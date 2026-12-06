@@ -321,31 +321,163 @@ func (p *Provider) GetUserVisitsTimeWindow(ctx context.Context, accountKey, user
 	return out, nil
 }
 
-// GetItemVisitsRange calls GET /items/visits?ids={item_id}&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD (1 item per call per ML docs).
+// GetItemVisitsRange calls GET /items/visits?ids={item_id}&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD (1 item per call per ML docs)
+// with fallback to GET /items/{item_id}/visits/time_window?last={days}&unit=day.
+// Handles both single JSON object and JSON array payloads returned by Mercado Livre.
 func (p *Provider) GetItemVisitsRange(ctx context.Context, accountKey, itemID string, from, to time.Time) (int, error) {
+	days := int(to.UTC().Sub(from.UTC()).Hours() / 24)
+	if days < 1 {
+		days = 1
+	}
+	if days > 150 {
+		days = 150
+		from = to.UTC().AddDate(0, 0, -150)
+	}
+
 	q := url.Values{}
 	q.Set("ids", itemID)
 	q.Set("date_from", from.UTC().Format("2006-01-02"))
 	q.Set("date_to", to.UTC().Format("2006-01-02"))
 	res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/items/visits?"+q.Encode(), nil)
+	if err == nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+		if total, decErr := decodeItemVisitsPayload(res.RawBody, itemID); decErr == nil {
+			return total, nil
+		}
+	}
+
+	// Fallback to /items/{item_id}/visits/time_window?last={days}&unit=day
+	twPath := fmt.Sprintf("/items/%s/visits/time_window?last=%d&unit=day", url.PathEscape(itemID), days)
+	twRes, twErr := p.doJSON(ctx, accountKey, http.MethodGet, twPath, nil)
+	if twErr == nil && twRes.StatusCode >= 200 && twRes.StatusCode < 300 {
+		if total, decErr := decodeItemVisitsPayload(twRes.RawBody, itemID); decErr == nil {
+			return total, nil
+		}
+	}
+
 	if err != nil {
 		return 0, err
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
+	if res != nil && (res.StatusCode < 200 || res.StatusCode >= 300) {
 		return 0, domain.NewUpstreamError(
 			domain.MarketplaceMercadoLivre,
 			res.StatusCode,
-			fmt.Sprintf("Falha ao consultar visitas do anúncio '%s'.", itemID),
+			fmt.Sprintf("Falha ao consultar visitas do anúncio '%s' (%s).", itemID, formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
 			res.JSON,
 		)
 	}
-	var payload struct {
-		TotalVisits int `json:"total_visits"`
+	if twErr != nil {
+		return 0, twErr
 	}
-	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
-		return 0, err
+	if twRes != nil && (twRes.StatusCode < 200 || twRes.StatusCode >= 300) {
+		return 0, domain.NewUpstreamError(
+			domain.MarketplaceMercadoLivre,
+			twRes.StatusCode,
+			fmt.Sprintf("Falha ao consultar visitas do anúncio '%s' (%s).", itemID, formatUpstreamDetail(twRes.StatusCode, twRes.RawBody, twRes.JSON)),
+			twRes.JSON,
+		)
 	}
-	return payload.TotalVisits, nil
+	return 0, fmt.Errorf("formato inesperado na resposta de visitas do anúncio '%s'", itemID)
+}
+
+func decodeItemVisitsPayload(raw []byte, itemID string) (int, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return 0, nil
+	}
+
+	type visitEntry struct {
+		ItemID      string `json:"item_id"`
+		TotalVisits int    `json:"total_visits"`
+		Results     []struct {
+			Total int `json:"total"`
+		} `json:"results"`
+	}
+
+	extractEntryVisits := func(e visitEntry) int {
+		if e.TotalVisits > 0 {
+			return e.TotalVisits
+		}
+		sum := 0
+		for _, r := range e.Results {
+			sum += r.Total
+		}
+		return sum
+	}
+
+	// Case 1: JSON array (e.g. [{"item_id":"MLB...","total_visits":42}])
+	if strings.HasPrefix(trimmed, "[") {
+		var entries []visitEntry
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return 0, err
+		}
+		if len(entries) == 0 {
+			return 0, nil
+		}
+		total := 0
+		matched := false
+		for _, e := range entries {
+			if itemID != "" && strings.EqualFold(e.ItemID, itemID) {
+				total += extractEntryVisits(e)
+				matched = true
+			}
+		}
+		if matched {
+			return total, nil
+		}
+		for _, e := range entries {
+			total += extractEntryVisits(e)
+		}
+		return total, nil
+	}
+
+	// Case 2: JSON object (e.g. {"item_id":"MLB...","total_visits":42} or {"MLB...":42})
+	var single visitEntry
+	if err := json.Unmarshal(raw, &single); err == nil {
+		if single.TotalVisits > 0 || len(single.Results) > 0 || single.ItemID != "" {
+			return extractEntryVisits(single), nil
+		}
+	}
+
+	var idMap map[string]int
+	if err := json.Unmarshal(raw, &idMap); err == nil && len(idMap) > 0 {
+		if v, ok := idMap[itemID]; ok {
+			return v, nil
+		}
+		sum := 0
+		for _, v := range idMap {
+			sum += v
+		}
+		return sum, nil
+	}
+
+	return 0, fmt.Errorf("não foi possível decodificar resposta de visitas")
+}
+
+func formatUpstreamDetail(status int, rawBody []byte, parsed any) string {
+	var code, msg, blockedBy string
+	if m, ok := parsed.(map[string]any); ok {
+		code = asString(m["code"])
+		if code == "" {
+			code = asString(m["error"])
+		}
+		msg = asString(m["message"])
+		blockedBy = asString(m["blocked_by"])
+	}
+	rawStr := string(rawBody)
+	isPolicyAgent := status == http.StatusForbidden && (strings.Contains(rawStr, "PA_UNAUTHORIZED_RESULT_FROM_POLICIES") ||
+		strings.Contains(rawStr, "PolicyAgent") ||
+		strings.EqualFold(blockedBy, "PolicyAgent"))
+	if isPolicyAgent {
+		return "HTTP 403 PolicyAgent — verifique no DevCenter do Mercado Livre se as permissões de leitura/escrita (Pedidos/Vendas) estão habilitadas e reconecte a conta OAuth"
+	}
+	parts := []string{fmt.Sprintf("HTTP %d", status)}
+	if code != "" {
+		parts = append(parts, code)
+	}
+	if msg != "" && msg != code {
+		parts = append(parts, msg)
+	}
+	return strings.Join(parts, ": ")
 }
 
 // GetItemPerformance calls GET /item/{item_id}/performance (current quality API replacing discontinued /health).
@@ -407,12 +539,100 @@ func (p *Provider) GetPurchaseExperience(ctx context.Context, accountKey, itemID
 	return nil, lastErr
 }
 
-// SearchSellerOrders calls GET /orders/search?seller={user_id}&order.date_created.from=...&order.date_created.to=...
+// SearchSellerOrders calls GET /orders/search?seller={user_id} with progressive fallback across
+// supported Mercado Livre date filter formats and clear upstream diagnostics on 403/4xx.
 func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID string, from, to time.Time, maxOrders int) ([]OrderRecord, int, error) {
 	if maxOrders <= 0 {
 		maxOrders = 250
 	}
 	const pageLimit = 50
+	fromUTC := from.UTC().Truncate(time.Hour)
+	toUTC := to.UTC().Truncate(time.Hour).Add(time.Hour)
+
+	type queryStrategy struct {
+		name        string
+		localFilter bool
+		build       func(limit, offset int) url.Values
+	}
+
+	strategies := []queryStrategy{
+		{
+			name: "date_created_rfc3339",
+			build: func(limit, offset int) url.Values {
+				q := url.Values{}
+				q.Set("seller", userID)
+				q.Set("order.date_created.from", fromUTC.Format(time.RFC3339))
+				q.Set("order.date_created.to", toUTC.Format(time.RFC3339))
+				q.Set("sort", "date_desc")
+				q.Set("limit", strconv.Itoa(limit))
+				q.Set("offset", strconv.Itoa(offset))
+				return q
+			},
+		},
+		{
+			name: "date_closed_from",
+			build: func(limit, offset int) url.Values {
+				q := url.Values{}
+				q.Set("seller", userID)
+				q.Set("order.date_closed.from", fromUTC.Format(time.RFC3339))
+				q.Set("sort", "date_desc")
+				q.Set("limit", strconv.Itoa(limit))
+				q.Set("offset", strconv.Itoa(offset))
+				return q
+			},
+		},
+		{
+			name: "paid_date_closed_from",
+			build: func(limit, offset int) url.Values {
+				q := url.Values{}
+				q.Set("seller", userID)
+				q.Set("order.status", "paid")
+				q.Set("order.date_closed.from", fromUTC.Format(time.RFC3339))
+				q.Set("sort", "date_desc")
+				q.Set("limit", strconv.Itoa(limit))
+				q.Set("offset", strconv.Itoa(offset))
+				return q
+			},
+		},
+		{
+			name:        "seller_recent_local_filter",
+			localFilter: true,
+			build: func(limit, offset int) url.Values {
+				q := url.Values{}
+				q.Set("seller", userID)
+				q.Set("sort", "date_desc")
+				q.Set("limit", strconv.Itoa(limit))
+				q.Set("offset", strconv.Itoa(offset))
+				return q
+			},
+		},
+	}
+
+	var lastErr error
+	for _, strat := range strategies {
+		orders, total, statusCode, err := p.fetchSellerOrdersWithStrategy(ctx, accountKey, maxOrders, pageLimit, fromUTC, strat.localFilter, strat.build)
+		if err == nil {
+			return orders, total, nil
+		}
+		lastErr = err
+		// Retry next strategy only on 400 Bad Request (parameter/date format mismatch).
+		// On 401/403/5xx, stop immediately and surface the exact upstream error.
+		if statusCode != http.StatusBadRequest {
+			return orders, total, err
+		}
+	}
+	return nil, 0, lastErr
+}
+
+func (p *Provider) fetchSellerOrdersWithStrategy(
+	ctx context.Context,
+	accountKey string,
+	maxOrders int,
+	pageLimit int,
+	fromUTC time.Time,
+	localFilter bool,
+	buildQuery func(limit, offset int) url.Values,
+) ([]OrderRecord, int, int, error) {
 	offset := 0
 	total := 0
 	orders := make([]OrderRecord, 0, min(maxOrders, 100))
@@ -422,23 +642,17 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 		if rem := maxOrders - len(orders); rem < limit {
 			limit = rem
 		}
-		q := url.Values{}
-		q.Set("seller", userID)
-		q.Set("order.date_created.from", from.UTC().Format("2006-01-02T15:04:05.000-00:00"))
-		q.Set("order.date_created.to", to.UTC().Format("2006-01-02T15:04:05.000-00:00"))
-		q.Set("sort", "date_desc")
-		q.Set("limit", strconv.Itoa(limit))
-		q.Set("offset", strconv.Itoa(offset))
+		q := buildQuery(limit, offset)
 
 		res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/orders/search?"+q.Encode(), nil)
 		if err != nil {
-			return orders, total, err
+			return orders, total, 0, err
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return orders, total, domain.NewUpstreamError(
+			return orders, total, res.StatusCode, domain.NewUpstreamError(
 				domain.MarketplaceMercadoLivre,
 				res.StatusCode,
-				"Falha ao consultar pedidos da loja (/orders/search).",
+				fmt.Sprintf("Falha ao consultar pedidos da loja (/orders/search — %s).", formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
 				res.JSON,
 			)
 		}
@@ -452,16 +666,33 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 			Results []OrderRecord `json:"results"`
 		}
 		if err := json.Unmarshal(res.RawBody, &page); err != nil {
-			return orders, total, fmt.Errorf("decode ML orders search: %w", err)
+			return orders, total, res.StatusCode, fmt.Errorf("decode ML orders search: %w", err)
 		}
-		total = page.Paging.Total
-		orders = append(orders, page.Results...)
-		if len(page.Results) < limit || len(orders) >= total {
-			break
+
+		if localFilter {
+			reachedOlder := false
+			for _, ord := range page.Results {
+				tsStr := firstNonEmpty(ord.DateCreated, ord.DateClosed)
+				if ts, ok := parseMLTime(tsStr); ok && ts.Before(fromUTC) {
+					reachedOlder = true
+					continue
+				}
+				orders = append(orders, ord)
+			}
+			total = len(orders)
+			if reachedOlder || len(page.Results) < limit {
+				break
+			}
+		} else {
+			total = page.Paging.Total
+			orders = append(orders, page.Results...)
+			if len(page.Results) < limit || len(orders) >= total {
+				break
+			}
 		}
 		offset += len(page.Results)
 	}
-	return orders, total, nil
+	return orders, total, http.StatusOK, nil
 }
 
 // SearchSellerQuestions calls GET /questions/search?seller_id={user_id}&api_version=4.

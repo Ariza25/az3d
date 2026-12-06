@@ -876,13 +876,9 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 		effCanc = r.Seller.CancellationsRealRate
 	}
 
-	if effClaims > 0.02 || r.Seller.ReputationLevelID == "1_red" || r.Seller.ReputationLevelID == "2_orange" || r.Seller.ReputationLevelID == "3_yellow" {
-		prio := "critica"
-		if effClaims <= 0.02 && r.Seller.ReputationLevelID == "3_yellow" {
-			prio = "alta"
-		}
+	if effClaims > 0.02 {
 		recs = append(recs, domain.ImprovementRecommendation{
-			Priority: prio,
+			Priority: "critica",
 			Category: "Reputação",
 			Title:    "Reduzir taxa de reclamações para proteger ou recuperar o termômetro Verde",
 			Evidence: fmt.Sprintf("Reputação atual: %s | Reclamações: %.2f%% (%d) — limite MLB: <= 2,00%% (Verde) e <= 1,00%% (MercadoLíder).",
@@ -904,6 +900,23 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 			ActionSteps: []string{
 				"Revisar dúvidas recorrentes nas perguntas e incluir medidas, voltagem e itens inclusos na ficha técnica.",
 				"Acompanhar semanalmente o índice de experiência de compra por item.",
+			},
+		})
+	} else if (r.Seller.ReputationLevelID == "1_red" || r.Seller.ReputationLevelID == "2_orange" || r.Seller.ReputationLevelID == "3_yellow") &&
+		effDelayed <= 0.10 && effCanc <= 0.015 {
+		recs = append(recs, domain.ImprovementRecommendation{
+			Priority: "alta",
+			Category: "Reputação",
+			Title:    "Sustentar métricas limpas e acelerar volume para voltar ao termômetro Verde",
+			Evidence: fmt.Sprintf("Reputação atual: %s | Reclamações: %.2f%% (%d) | Atrasos: %.2f%% (%d) | Cancelamentos: %.2f%% (%d).",
+				r.Seller.ReputationLabel,
+				effClaims*100, max(r.Seller.ClaimsCount, r.Seller.ClaimsRealCount),
+				effDelayed*100, max(r.Seller.DelayedHandlingCount, r.Seller.DelayedRealCount),
+				effCanc*100, max(r.Seller.CancellationsCount, r.Seller.CancellationsRealCount)),
+			Impact: "Voltar ao Verde eleva exposição orgânica, libera participação em campanhas e reduz custo de frete subsidiado.",
+			ActionSteps: []string{
+				"Manter entregas no prazo, zero cancelamentos e resposta rápida no pós-venda para diluir incidentes da janela anterior.",
+				"Acelerar giro nos anúncios com maior taxa de conversão para completar a janela de recuperação mais rápido.",
 			},
 		})
 	}

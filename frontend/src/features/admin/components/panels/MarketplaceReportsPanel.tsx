@@ -1,9 +1,11 @@
-import React, { useId, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
   Award,
   BarChart3,
+  ChevronLeft,
+  ChevronRight,
   Download,
   ExternalLink,
   Eye,
@@ -11,11 +13,12 @@ import {
   MessageCircleQuestion,
   Package,
   RefreshCw,
+  Search,
   ShoppingBag,
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
-import { HubImprovementRecommendation, HubStoreMetricsReport } from '../../../../types';
+import { HubImprovementRecommendation, HubListingMetric, HubStoreMetricsReport } from '../../../../types';
 import { api } from '../../../../services/api';
 
 interface MarketplaceReportsPanelProps {
@@ -47,6 +50,127 @@ const PRIORITY_STYLES: Record<string, { label: string; cls: string }> = {
   },
 };
 
+const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
+
+type AttentionFilter = 'all' | 'stock' | 'photos' | 'gtin' | 'exposure';
+
+interface TablePaginationProps {
+  label: string;
+  currentPage: number;
+  pageSize: number;
+  totalItems: number;
+  onPageChange: (page: number) => void;
+  onPageSizeChange: (size: number) => void;
+}
+
+const buildPageRange = (current: number, totalPages: number): Array<number | 'ellipsis'> => {
+  if (totalPages <= 7) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const pages: Array<number | 'ellipsis'> = [1];
+  const start = Math.max(2, current - 1);
+  const end = Math.min(totalPages - 1, current + 1);
+  if (start > 2) pages.push('ellipsis');
+  for (let p = start; p <= end; p++) pages.push(p);
+  if (end < totalPages - 1) pages.push('ellipsis');
+  pages.push(totalPages);
+  return pages;
+};
+
+const TablePagination: React.FC<TablePaginationProps> = ({
+  label,
+  currentPage,
+  pageSize,
+  totalItems,
+  onPageChange,
+  onPageSizeChange,
+}) => {
+  const selectId = useId();
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const safePage = Math.min(Math.max(1, currentPage), totalPages);
+  const startIdx = totalItems === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const endIdx = Math.min(totalItems, safePage * pageSize);
+  const pages = buildPageRange(safePage, totalPages);
+
+  return (
+    <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between text-xs">
+      <div className="flex flex-wrap items-center gap-3 text-slate-600 dark:text-slate-400">
+        <span>
+          Mostrando <strong className="text-slate-900 dark:text-white">{startIdx}–{endIdx}</strong> de{' '}
+          <strong className="text-slate-900 dark:text-white">{totalItems}</strong> anúncio(s)
+        </span>
+        <div className="flex items-center gap-1.5">
+          <label htmlFor={selectId} className="text-[11px] font-semibold">
+            Por página:
+          </label>
+          <select
+            id={selectId}
+            value={pageSize}
+            onChange={(e) => onPageSizeChange(Number(e.target.value))}
+            className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+          >
+            {PAGE_SIZE_OPTIONS.map((size) => (
+              <option key={size} value={size}>
+                {size}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {totalPages > 1 && (
+        <nav aria-label={label} className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onPageChange(safePage - 1)}
+            disabled={safePage <= 1}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200 dark:hover:bg-chumbo-800"
+          >
+            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Anterior</span>
+          </button>
+
+          {pages.map((entry, idx) =>
+            entry === 'ellipsis' ? (
+              <span
+                key={`ellipsis-${idx}`}
+                aria-hidden="true"
+                className="px-1.5 text-slate-400 dark:text-slate-500"
+              >
+                …
+              </span>
+            ) : (
+              <button
+                key={entry}
+                type="button"
+                onClick={() => onPageChange(entry)}
+                aria-current={entry === safePage ? 'page' : undefined}
+                className={`min-w-[30px] rounded-lg border px-2 py-1.5 text-xs font-bold transition ${
+                  entry === safePage
+                    ? 'border-cyan-600 bg-cyan-600 text-white shadow-sm dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
+                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200 dark:hover:bg-chumbo-800'
+                }`}
+              >
+                {entry}
+              </button>
+            )
+          )}
+
+          <button
+            type="button"
+            onClick={() => onPageChange(safePage + 1)}
+            disabled={safePage >= totalPages}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200 dark:hover:bg-chumbo-800"
+          >
+            <span>Próxima</span>
+            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </nav>
+      )}
+    </div>
+  );
+};
+
 export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = ({
   tenantId,
   onMessage,
@@ -58,6 +182,83 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   const [report, setReport] = useState<HubStoreMetricsReport | null>(null);
   const [busy, setBusy] = useState<'overview' | 'download_pdf' | 'preview_pdf' | null>(null);
+
+  // Pagination & filtering state for both listing tables
+  const [perfSearch, setPerfSearch] = useState('');
+  const [perfPage, setPerfPage] = useState(1);
+  const [perfPageSize, setPerfPageSize] = useState<number>(10);
+
+  const [attnSearch, setAttnSearch] = useState('');
+  const [attnFilter, setAttnFilter] = useState<AttentionFilter>('all');
+  const [attnPage, setAttnPage] = useState(1);
+  const [attnPageSize, setAttnPageSize] = useState<number>(10);
+
+  useEffect(() => {
+    setPerfPage(1);
+    setAttnPage(1);
+  }, [report]);
+
+  const rankedItems = useMemo<HubListingMetric[]>(() => {
+    if (!report) return [];
+    const base = report.items && report.items.length > 0 ? [...report.items] : [...(report.top_performers || [])];
+    base.sort((a, b) => {
+      if (b.period_revenue !== a.period_revenue) return b.period_revenue - a.period_revenue;
+      if (b.period_orders !== a.period_orders) return b.period_orders - a.period_orders;
+      if (b.period_visits !== a.period_visits) return b.period_visits - a.period_visits;
+      return b.sold_quantity - a.sold_quantity;
+    });
+    const q = perfSearch.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter(
+      (item) => item.title.toLowerCase().includes(q) || item.id.toLowerCase().includes(q)
+    );
+  }, [report, perfSearch]);
+
+  const attentionItems = useMemo<HubListingMetric[]>(() => {
+    if (!report) return [];
+    const ordered: HubListingMetric[] = [];
+    const seen = new Set<string>();
+    for (const item of report.needs_attention || []) {
+      ordered.push(item);
+      seen.add(item.id);
+    }
+    for (const item of report.items || []) {
+      if (!seen.has(item.id) && item.attention_reasons && item.attention_reasons.length > 0) {
+        ordered.push(item);
+        seen.add(item.id);
+      }
+    }
+    const q = attnSearch.trim().toLowerCase();
+    return ordered.filter((item) => {
+      if (q && !item.title.toLowerCase().includes(q) && !item.id.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (attnFilter === 'all') return true;
+      const joined = (item.attention_reasons || []).join(' ').toLowerCase();
+      if (attnFilter === 'stock') return joined.includes('estoque');
+      if (attnFilter === 'photos') return joined.includes('foto');
+      if (attnFilter === 'gtin') return joined.includes('gtin') || joined.includes('ean');
+      if (attnFilter === 'exposure') {
+        return (
+          joined.includes('exposição') ||
+          joined.includes('conversão') ||
+          joined.includes('visitas sem venda') ||
+          joined.includes('qualidade')
+        );
+      }
+      return true;
+    });
+  }, [report, attnSearch, attnFilter]);
+
+  const pagedRankedItems = useMemo(() => {
+    const start = (perfPage - 1) * perfPageSize;
+    return rankedItems.slice(start, start + perfPageSize);
+  }, [rankedItems, perfPage, perfPageSize]);
+
+  const pagedAttentionItems = useMemo(() => {
+    const start = (attnPage - 1) * attnPageSize;
+    return attentionItems.slice(start, start + attnPageSize);
+  }, [attentionItems, attnPage, attnPageSize]);
 
   const handleLoadOverview = async () => {
     if (!tenantId) return;
@@ -363,115 +564,272 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </section>
           )}
 
-          {/* Top Performers Table */}
-          {report.top_performers && report.top_performers.length > 0 && (
+          {/* Top Performers / All Analyzed Items Paginated Table */}
+          {((report.items && report.items.length > 0) ||
+            (report.top_performers && report.top_performers.length > 0)) && (
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <h3 className="mb-3 text-sm font-extrabold text-slate-900 dark:text-white">
-                Top Anúncios no Período ({report.top_performers.length})
-              </h3>
+              <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Desempenho dos Anúncios no Período ({rankedItems.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Ordenado por receita, pedidos, visitas no período e histórico de vendas.
+                  </p>
+                </div>
+                <div className="relative w-full sm:w-64">
+                  <Search
+                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <input
+                    type="search"
+                    value={perfSearch}
+                    onChange={(e) => {
+                      setPerfSearch(e.target.value);
+                      setPerfPage(1);
+                    }}
+                    placeholder="Filtrar por título ou MLB..."
+                    aria-label="Filtrar anúncios por título ou código"
+                    className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                  />
+                </div>
+              </div>
+
               <div
                 tabIndex={0}
                 role="region"
-                aria-label="Top anúncios no período"
-                className="overflow-x-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
+                aria-label="Desempenho dos anúncios no período"
+                className="max-h-[540px] overflow-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
               >
                 <table className="min-w-full border-separate border-spacing-0 text-left text-xs">
-                  <caption className="sr-only">Anúncios com melhor faturamento e conversão</caption>
-                  <thead className="bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
+                  <caption className="sr-only">Anúncios ordenados por desempenho no período</caption>
+                  <thead className="sticky top-0 z-10 bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
                     <tr>
-                      <th scope="col" className="px-3 py-2 font-bold">Anúncio</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Preço</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Visitas</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Pedidos</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Conv.</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Receita</th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Anúncio
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Preço
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Visitas
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Pedidos
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Conv.
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Receita
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-chumbo-800">
-                    {report.top_performers.map((item) => (
-                      <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
-                        <td className="max-w-xs px-3 py-2 font-semibold text-slate-900 dark:text-white">
-                          {item.permalink ? (
-                            <a
-                              href={item.permalink}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 hover:text-cyan-700 hover:underline dark:hover:text-laser-400"
-                            >
-                              <span className="truncate">{item.title}</span>
-                              <ExternalLink className="h-3 w-3 shrink-0" />
-                            </a>
-                          ) : (
-                            <span className="truncate">{item.title}</span>
-                          )}
-                          <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2">{currencyBRL(item.price, item.currency_id)}</td>
-                        <td className="whitespace-nowrap px-3 py-2">{numberBR(item.period_visits)}</td>
-                        <td className="whitespace-nowrap px-3 py-2">{item.period_orders}</td>
-                        <td className="whitespace-nowrap px-3 py-2">{item.conversion_rate_pct.toFixed(2)}%</td>
-                        <td className="whitespace-nowrap px-3 py-2 font-bold text-emerald-700 dark:text-emerald-400">
-                          {currencyBRL(item.period_revenue, item.currency_id)}
+                    {pagedRankedItems.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="px-3 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          Nenhum anúncio encontrado para o filtro informado.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      pagedRankedItems.map((item) => (
+                        <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
+                          <td className="max-w-[260px] sm:max-w-sm px-3 py-2 font-semibold text-slate-900 dark:text-white">
+                            {item.permalink ? (
+                              <a
+                                href={item.permalink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={item.title}
+                                className="flex w-full min-w-0 items-center gap-1 hover:text-cyan-700 hover:underline dark:hover:text-laser-400"
+                              >
+                                <span className="truncate">{item.title}</span>
+                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              </a>
+                            ) : (
+                              <div className="truncate" title={item.title}>
+                                {item.title}
+                              </div>
+                            )}
+                            <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2">{currencyBRL(item.price, item.currency_id)}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{numberBR(item.period_visits)}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{item.period_orders}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{item.conversion_rate_pct.toFixed(2)}%</td>
+                          <td className="whitespace-nowrap px-3 py-2 font-bold text-emerald-700 dark:text-emerald-400">
+                            {currencyBRL(item.period_revenue, item.currency_id)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
+
+              <TablePagination
+                label="Paginação de desempenho dos anúncios"
+                currentPage={perfPage}
+                pageSize={perfPageSize}
+                totalItems={rankedItems.length}
+                onPageChange={setPerfPage}
+                onPageSizeChange={(size) => {
+                  setPerfPageSize(size);
+                  setPerfPage(1);
+                }}
+              />
             </section>
           )}
 
-          {/* Needs Attention Table */}
-          {report.needs_attention && report.needs_attention.length > 0 && (
+          {/* Needs Attention Paginated Table */}
+          {((report.needs_attention && report.needs_attention.length > 0) ||
+            (report.items && report.items.some((it) => (it.attention_reasons || []).length > 0))) && (
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="mb-3 flex items-center gap-2">
-                <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Anúncios que Precisam de Atenção ({report.needs_attention.length})
-                </h3>
+              <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                <div className="flex items-center gap-2">
+                  <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" aria-hidden="true" />
+                  <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                    Anúncios que Precisam de Atenção ({attentionItems.length})
+                  </h3>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap gap-1" role="group" aria-label="Filtrar por tipo de alerta">
+                    {(
+                      [
+                        { id: 'all', label: 'Todos' },
+                        { id: 'stock', label: 'Estoque' },
+                        { id: 'photos', label: 'Fotos' },
+                        { id: 'gtin', label: 'GTIN/EAN' },
+                        { id: 'exposure', label: 'Conversão/Exposição' },
+                      ] as const
+                    ).map((chip) => (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        aria-pressed={attnFilter === chip.id}
+                        onClick={() => {
+                          setAttnFilter(chip.id);
+                          setAttnPage(1);
+                        }}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                          attnFilter === chip.id
+                            ? 'border-cyan-600 bg-cyan-600 text-white dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-300 dark:hover:bg-chumbo-800'
+                        }`}
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="relative w-full sm:w-56">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={attnSearch}
+                      onChange={(e) => {
+                        setAttnSearch(e.target.value);
+                        setAttnPage(1);
+                      }}
+                      placeholder="Buscar anúncio..."
+                      aria-label="Buscar anúncios que precisam de atenção"
+                      className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                    />
+                  </div>
+                </div>
               </div>
+
               <div
                 tabIndex={0}
                 role="region"
                 aria-label="Anúncios que precisam de atenção"
-                className="overflow-x-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
+                className="max-h-[540px] overflow-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
               >
                 <table className="min-w-full border-separate border-spacing-0 text-left text-xs">
                   <caption className="sr-only">Anúncios com alertas de qualidade, estoque ou conversão</caption>
-                  <thead className="bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
+                  <thead className="sticky top-0 z-10 bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
                     <tr>
-                      <th scope="col" className="px-3 py-2 font-bold">Anúncio</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Estoque</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Fotos</th>
-                      <th scope="col" className="px-3 py-2 font-bold">Pontos de Atenção</th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Anúncio
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Estoque
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Fotos
+                      </th>
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                        Pontos de Atenção
+                      </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-chumbo-800">
-                    {report.needs_attention.map((item) => (
-                      <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
-                        <td className="max-w-xs px-3 py-2 font-semibold text-slate-900 dark:text-white">
-                          <div className="truncate">{item.title}</div>
-                          <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
-                        </td>
-                        <td className="whitespace-nowrap px-3 py-2">{item.available_quantity}</td>
-                        <td className="whitespace-nowrap px-3 py-2">{item.picture_count}</td>
-                        <td className="px-3 py-2">
-                          <div className="flex flex-wrap gap-1">
-                            {(item.attention_reasons || []).map((reason, rIdx) => (
-                              <span
-                                key={rIdx}
-                                className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800 dark:bg-rose-500/20 dark:text-rose-200"
-                              >
-                                {reason}
-                              </span>
-                            ))}
-                          </div>
+                    {pagedAttentionItems.length === 0 ? (
+                      <tr>
+                        <td colSpan={4} className="px-3 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                          Nenhum anúncio encontrado com os filtros atuais.
                         </td>
                       </tr>
-                    ))}
+                    ) : (
+                      pagedAttentionItems.map((item) => (
+                        <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
+                          <td className="max-w-[260px] sm:max-w-sm px-3 py-2 font-semibold text-slate-900 dark:text-white">
+                            {item.permalink ? (
+                              <a
+                                href={item.permalink}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={item.title}
+                                className="flex w-full min-w-0 items-center gap-1 hover:text-cyan-700 hover:underline dark:hover:text-laser-400"
+                              >
+                                <span className="truncate">{item.title}</span>
+                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              </a>
+                            ) : (
+                              <div className="truncate" title={item.title}>
+                                {item.title}
+                              </div>
+                            )}
+                            <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2">{item.available_quantity}</td>
+                          <td className="whitespace-nowrap px-3 py-2">{item.picture_count}</td>
+                          <td className="px-3 py-2">
+                            <div className="flex flex-wrap gap-1">
+                              {(item.attention_reasons || []).map((reason, rIdx) => (
+                                <span
+                                  key={rIdx}
+                                  className="rounded-full bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-800 dark:bg-rose-500/20 dark:text-rose-200"
+                                >
+                                  {reason}
+                                </span>
+                              ))}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
                   </tbody>
                 </table>
               </div>
+
+              <TablePagination
+                label="Paginação de anúncios que precisam de atenção"
+                currentPage={attnPage}
+                pageSize={attnPageSize}
+                totalItems={attentionItems.length}
+                onPageChange={setAttnPage}
+                onPageSizeChange={(size) => {
+                  setAttnPageSize(size);
+                  setAttnPage(1);
+                }}
+              />
             </section>
           )}
         </div>
