@@ -7,4 +7,5 @@ export * from './products';
 export * from './shipping';
 export * from './orders';
 export * from './marketplace';
+export * from './marketplaceHub';
 export * from './filament';

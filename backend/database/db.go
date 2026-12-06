@@ -55,6 +55,8 @@ var tenantScopedTables = []string{
 	"password_reset_tokens",
 	"chat_conversations",
 	"chat_messages",
+	"marketplace_listing_templates",
+	"marketplace_publish_logs",
 }
 
 // OpenExistingDB opens the platform database without migrations or bootstrap.

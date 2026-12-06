@@ -5,6 +5,7 @@ export interface TabItem<T extends string = string> {
   label: string;
   icon?: React.ReactNode;
   badge?: number | string;
+  group?: string;
 }
 
 export interface TabsProps<T extends string = string> {

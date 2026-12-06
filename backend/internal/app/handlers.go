@@ -17,6 +17,7 @@ type Handlers struct {
 	TenantSettings *handlers.TenantSettingsHandler
 	Pricing        *handlers.PricingHandler
 	Marketplace    *handlers.MarketplaceHandler
+	MarketplaceHub *handlers.MarketplaceHubHandler
 	Carrier        *handlers.CarrierHandler
 	Shipment       *handlers.ShipmentHandler
 	Platform       *handlers.PlatformHandler
@@ -40,6 +41,7 @@ func NewHandlers(cfg *config.Config, db *gorm.DB) *Handlers {
 		TenantSettings: handlers.NewTenantSettingsHandler(),
 		Pricing:        handlers.NewPricingHandler(db, pricingService),
 		Marketplace:    handlers.NewMarketplaceHandler(cfg),
+		MarketplaceHub: handlers.NewMarketplaceHubHandler(cfg),
 		Carrier:        handlers.NewCarrierHandler(cfg),
 		Shipment:       handlers.NewShipmentHandler(cfg),
 		Platform:       handlers.NewPlatformHandler(cfg),

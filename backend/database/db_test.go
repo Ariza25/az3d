@@ -62,6 +62,8 @@ func TestTenantScopedTablesCoversPersistedTenantModels(t *testing.T) {
 		models.PasswordResetToken{},
 		models.ChatConversation{},
 		models.ChatMessage{},
+		models.MarketplaceListingTemplate{},
+		models.MarketplacePublishLog{},
 	}
 
 	configured := make(map[string]struct{}, len(tenantScopedTables))

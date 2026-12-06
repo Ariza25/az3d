@@ -21,6 +21,8 @@ import {
   MarketplaceConnectionsPanel,
   CarrierSettingsPanel,
   MarketplaceIntelligencePanel,
+  MarketplacePublisherPanel,
+  MarketplaceReportsPanel,
 } from './panels';
 import { AdminDashboard } from './AdminDashboard';
 import { AdminInventory } from './AdminInventory';
@@ -55,6 +57,8 @@ export type AdminSection =
   | 'finance'
   | 'settings'
   | 'marketplaces'
+  | 'marketplace_publisher'
+  | 'marketplace_reports'
   | 'intelligence'
   | 'image_converter'
   | 'studio_3d';
@@ -275,47 +279,76 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
             )}
           </div>
 
-          {/* Navigation Menu Links */}
-          <nav className="space-y-1 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/40 dark:backdrop-blur-sm">
-            {tenantNavigation.map((item) => {
-              const isActive = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectTab(item.id)}
-                  className={`group flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-xs font-semibold transition-all duration-150 ${
-                    isActive
-                      ? 'bg-cyan-600 text-white font-bold shadow-sm dark:bg-laser-400 dark:text-chumbo-950'
-                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-chumbo-800/80 dark:hover:text-white'
-                  }`}
+          {/* Navigation Menu Links (Grouped for Clear Separation) */}
+          <nav
+            aria-label="Navegação administrativa da loja"
+            className="space-y-3 rounded-2xl border border-slate-200 bg-white p-2.5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/40 dark:backdrop-blur-sm"
+          >
+            {(() => {
+              const groups: Array<{ label?: string; items: TabItem<AdminSection>[] }> = [];
+              for (const item of tenantNavigation) {
+                const last = groups[groups.length - 1];
+                if (!last || last.label !== item.group) {
+                  groups.push({ label: item.group, items: [item] });
+                } else {
+                  last.items.push(item);
+                }
+              }
+              return groups.map((grp, gIdx) => (
+                <div
+                  key={`${grp.label || 'default'}-${gIdx}`}
+                  className={gIdx > 0 ? 'border-t border-slate-100 pt-2.5 dark:border-chumbo-800/80' : ''}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={`shrink-0 ${
-                        isActive
-                          ? 'text-white dark:text-chumbo-950'
-                          : 'text-slate-400 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white'
-                      }`}
-                    >
-                      {item.icon}
-                    </span>
-                    <span className="truncate">{item.label}</span>
-                  </div>
-                  {item.badge !== undefined && (
-                    <span
-                      className={`ml-2 shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
-                        isActive
-                          ? 'bg-white/20 text-white dark:bg-chumbo-950/20 dark:text-chumbo-950'
-                          : 'border border-slate-200 bg-slate-100 text-slate-600 group-hover:bg-slate-200 dark:border-transparent dark:bg-chumbo-800 dark:text-slate-300 dark:group-hover:bg-chumbo-700'
-                      }`}
-                    >
-                      {item.badge}
-                    </span>
+                  {grp.label && (
+                    <div className="px-3 pb-1.5 text-[10px] font-extrabold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                      {grp.label}
+                    </div>
                   )}
-                </button>
-              );
-            })}
+                  <div className="space-y-1">
+                    {grp.items.map((item) => {
+                      const isActive = activeTab === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          aria-current={isActive ? 'page' : undefined}
+                          onClick={() => onSelectTab(item.id)}
+                          className={`group flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-xs font-semibold transition-all duration-150 ${
+                            isActive
+                              ? 'bg-cyan-600 text-white font-bold shadow-sm dark:bg-laser-400 dark:text-chumbo-950'
+                              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-chumbo-800/80 dark:hover:text-white'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`shrink-0 ${
+                                isActive
+                                  ? 'text-white dark:text-chumbo-950'
+                                  : 'text-slate-400 group-hover:text-slate-900 dark:text-slate-400 dark:group-hover:text-white'
+                              }`}
+                            >
+                              {item.icon}
+                            </span>
+                            <span className="truncate">{item.label}</span>
+                          </div>
+                          {item.badge !== undefined && (
+                            <span
+                              className={`ml-2 shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold ${
+                                isActive
+                                  ? 'bg-white/20 text-white dark:bg-chumbo-950/20 dark:text-chumbo-950'
+                                  : 'border border-slate-200 bg-slate-100 text-slate-600 group-hover:bg-slate-200 dark:border-transparent dark:bg-chumbo-800 dark:text-slate-300 dark:group-hover:bg-chumbo-700'
+                              }`}
+                            >
+                              {item.badge}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ));
+            })()}
           </nav>
 
           {/* Return button in sidebar */}
@@ -439,6 +472,21 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
                 mappings={mappings}
                 onMappingsChanged={setMappings}
                 onProductsImported={onProductsImported}
+                onMessage={onMessage}
+              />
+            )}
+
+            {activeTab === 'marketplace_publisher' && (
+              <MarketplacePublisherPanel
+                tenantId={activeTenant?.id}
+                products={products}
+                onMessage={onMessage}
+              />
+            )}
+
+            {activeTab === 'marketplace_reports' && (
+              <MarketplaceReportsPanel
+                tenantId={activeTenant?.id}
                 onMessage={onMessage}
               />
             )}

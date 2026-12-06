@@ -29,7 +29,7 @@ func BuildRouter(cfg *config.Config, h *Handlers) *gin.Engine {
 		AllowOrigins:     cfg.CORSOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-Tenant-ID"},
-		ExposeHeaders:    []string{"Content-Length"},
+		ExposeHeaders:    []string{"Content-Length", "Content-Disposition"},
 		AllowCredentials: true,
 		MaxAge:           12 * time.Hour,
 	}))
@@ -178,6 +178,46 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 		admin.GET("/marketplaces/search-insights", h.Marketplace.GetMLSearchInsights)
 		admin.GET("/marketplaces/listing-audit", h.Marketplace.AuditMLListing)
 		admin.GET("/marketplaces/product-opportunities", h.Marketplace.GetMLProductOpportunities)
+
+		// Marketplace Hub: Templates, Compliance, Publicacao e Relatorios PDF (ML, Shopee, Amazon)
+		hub := admin.Group("/marketplace-hub")
+		{
+			hub.GET("/status", h.MarketplaceHub.GetHubStatus)
+
+			hub.POST("/templates/import/reference", h.MarketplaceHub.ImportTemplateReference)
+			hub.POST("/templates/import/json", h.MarketplaceHub.ImportTemplateRawJSON)
+			hub.GET("/templates", h.MarketplaceHub.ListTemplates)
+			hub.GET("/templates/:id", h.MarketplaceHub.GetTemplate)
+			hub.DELETE("/templates/:id", h.MarketplaceHub.DeleteTemplate)
+
+			hub.POST("/listings/preview", h.MarketplaceHub.PreviewListing)
+			hub.POST("/listings/validate", h.MarketplaceHub.ValidateListing)
+			hub.POST("/listings/publish", h.MarketplaceHub.PublishListing)
+			hub.GET("/listings/history", h.MarketplaceHub.ListPublishHistory)
+
+			hub.POST("/mercadolivre/parse-url", h.MarketplaceHub.MLParseURL)
+			hub.GET("/mercadolivre/items/:id", h.MarketplaceHub.MLGetItem)
+			hub.GET("/mercadolivre/user-products/:id", h.MarketplaceHub.MLGetUserProduct)
+			hub.GET("/mercadolivre/categories/:id/attributes", h.MarketplaceHub.MLCategoryAttributes)
+			hub.POST("/mercadolivre/pictures/upload", h.MarketplaceHub.MLUploadPicture)
+			hub.GET("/mercadolivre/metrics/overview", h.MarketplaceHub.MLMetricsOverview)
+			hub.GET("/mercadolivre/metrics/report.pdf", h.MarketplaceHub.MLMetricsReportPDF)
+			hub.POST("/mercadolivre/metrics/report.pdf", h.MarketplaceHub.MLRenderMetricsPDF)
+
+			hub.POST("/shopee/parse-url", h.MarketplaceHub.ShopeeParseURL)
+			hub.GET("/shopee/items/:id", h.MarketplaceHub.ShopeeGetItem)
+			hub.GET("/shopee/categories/:id/attributes", h.MarketplaceHub.ShopeeCategoryAttributes)
+			hub.GET("/shopee/logistics", h.MarketplaceHub.ShopeeLogistics)
+			hub.POST("/shopee/pictures/upload", h.MarketplaceHub.ShopeeUploadPicture)
+			hub.GET("/shopee/metrics/overview", h.MarketplaceHub.ShopeeMetricsOverview)
+			hub.GET("/shopee/metrics/report.pdf", h.MarketplaceHub.ShopeeMetricsReportPDF)
+			hub.POST("/shopee/metrics/report.pdf", h.MarketplaceHub.ShopeeRenderMetricsPDF)
+
+			hub.POST("/amazon/parse-url", h.MarketplaceHub.AmazonParseURL)
+			hub.GET("/amazon/listings/:sku", h.MarketplaceHub.AmazonGetListing)
+			hub.GET("/amazon/catalog/:asin", h.MarketplaceHub.AmazonGetCatalog)
+			hub.GET("/amazon/product-types/:type", h.MarketplaceHub.AmazonProductTypeDefinition)
+		}
 
 		admin.GET("/carrier-accounts", h.Carrier.GetCarrierAccounts)
 		admin.POST("/carrier-accounts", h.Carrier.SaveCarrierAccount)

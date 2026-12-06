@@ -1,0 +1,526 @@
+package shopee
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"az3d-backend/internal/marketplacehub/domain"
+)
+
+// ShopInfo represents GET /api/v2/shop/get_shop_info.
+type ShopInfo struct {
+	ShopName            string `json:"shop_name"`
+	Region              string `json:"region"`
+	Status              string `json:"status"`
+	IsCB                bool   `json:"is_cb"`
+	IsSIP               bool   `json:"is_sip"`
+	ShopFulfillmentFlag string `json:"shop_fulfillment_flag"`
+}
+
+// ShopPerformance represents parsed operational indicators from GET /api/v2/account_health/get_shop_performance.
+type ShopPerformance struct {
+	OverallRating     int     `json:"overall_rating"` // 1=Poor, 2=Improvement Needed, 3=Good, 4=Excellent
+	OverallRatingText string  `json:"overall_rating_text"`
+	LateShipmentRate  float64 `json:"late_shipment_rate"`   // 0..1 fraction (e.g. 0.05 = 5%)
+	NonFulfillRate    float64 `json:"non_fulfillment_rate"` // 0..1 fraction
+	CancellationRate  float64 `json:"cancellation_rate"`    // 0..1 fraction
+	ReturnRefundRate  float64 `json:"return_refund_rate"`   // 0..1 fraction
+	ChatResponseRate  float64 `json:"chat_response_rate"`   // 0..100 percentage
+	ChatResponseMins  float64 `json:"chat_response_mins"`
+	ShopRating        float64 `json:"shop_rating"` // 0..5.0
+	PenaltyPoints     int     `json:"penalty_points"`
+}
+
+// ItemExtraInfo represents one item from GET /api/v2/product/get_item_extra_info.
+type ItemExtraInfo struct {
+	ItemID       int64   `json:"item_id"`
+	Sale         int     `json:"sale"`
+	Views        int     `json:"views"`
+	Likes        int     `json:"likes"`
+	RatingStar   float64 `json:"rating_star"`
+	CommentCount int     `json:"comment_count"`
+}
+
+// OrderSummary represents an item from GET /api/v2/order/get_order_list.
+type OrderSummary struct {
+	OrderSN     string `json:"order_sn"`
+	OrderStatus string `json:"order_status"`
+}
+
+// OrderDetail represents one order from GET /api/v2/order/get_order_detail.
+type OrderDetail struct {
+	OrderSN      string  `json:"order_sn"`
+	OrderStatus  string  `json:"order_status"`
+	Currency     string  `json:"currency"`
+	CreateTime   int64   `json:"create_time"`
+	TotalAmount  float64 `json:"total_amount"`
+	CancelBy     string  `json:"cancel_by"`
+	CancelReason string  `json:"cancel_reason"`
+	ItemList     []struct {
+		ItemID                 int64   `json:"item_id"`
+		ItemName               string  `json:"item_name"`
+		ItemSKU                string  `json:"item_sku"`
+		ModelQuantityPurchased int     `json:"model_quantity_purchased"`
+		ModelDiscountedPrice   float64 `json:"model_discounted_price"`
+		ModelOriginalPrice     float64 `json:"model_original_price"`
+	} `json:"item_list"`
+}
+
+// GetShopInfo calls GET /api/v2/shop/get_shop_info.
+func (p *Provider) GetShopInfo(ctx context.Context, accountKey string) (ShopInfo, error) {
+	var out ShopInfo
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/shop/get_shop_info", nil, nil)
+	if err != nil {
+		return out, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+		return out, domain.NewUpstreamError(
+			domain.MarketplaceShopee,
+			res.StatusCode,
+			fmt.Sprintf("Falha ao consultar dados da loja na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+			res.JSON,
+		)
+	}
+	// Shopee get_shop_info returns fields at root level (or under response in some wrappers).
+	root, _ := res.JSON.(map[string]any)
+	src := root
+	if respObj, ok := root["response"].(map[string]any); ok && len(respObj) > 0 {
+		src = respObj
+	}
+	b, _ := json.Marshal(src)
+	_ = json.Unmarshal(b, &out)
+	return out, nil
+}
+
+// GetShopPerformance calls GET /api/v2/account_health/get_shop_performance and parses both
+// flat (current_val) and nested (current_period) Shopee v2 response formats defensively.
+func (p *Provider) GetShopPerformance(ctx context.Context, accountKey string) (ShopPerformance, error) {
+	var out ShopPerformance
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/account_health/get_shop_performance", nil, nil)
+	if err != nil {
+		return out, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+		return out, domain.NewUpstreamError(
+			domain.MarketplaceShopee,
+			res.StatusCode,
+			fmt.Sprintf("Falha ao consultar saúde da conta Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+			res.JSON,
+		)
+	}
+
+	root, _ := res.JSON.(map[string]any)
+	respObj, _ := root["response"].(map[string]any)
+	if respObj == nil {
+		return out, nil
+	}
+
+	if overall, ok := respObj["overall_performance"].(map[string]any); ok {
+		out.OverallRating = intVal(overall["rating"])
+		out.OverallRatingText = asString(overall["rating_text"])
+	}
+
+	if list, ok := respObj["metric_list"].([]any); ok {
+		for _, entry := range list {
+			m, ok := entry.(map[string]any)
+			if !ok {
+				continue
+			}
+			name := strings.ToLower(strings.TrimSpace(asString(m["metric_name"])))
+			val, hasVal := extractShopeeMetricValue(m)
+			unit := strings.ToLower(strings.TrimSpace(asString(m["unit"])))
+			if pts := intVal(m["penalty_points"]); pts > 0 {
+				out.PenaltyPoints += pts
+			}
+			if !hasVal {
+				continue
+			}
+
+			// Normalize percentage values (e.g., 5.2% -> 0.052 fraction for rate fields).
+			frac := val
+			if strings.Contains(unit, "%") || unit == "percentage" || val > 1.0 {
+				frac = val / 100.0
+			}
+
+			switch {
+			case strings.Contains(name, "late_shipment"):
+				if frac > out.LateShipmentRate {
+					out.LateShipmentRate = frac
+				}
+			case strings.Contains(name, "non_fulfillment"):
+				if frac > out.NonFulfillRate {
+					out.NonFulfillRate = frac
+				}
+			case strings.Contains(name, "cancellation"):
+				if frac > out.CancellationRate {
+					out.CancellationRate = frac
+				}
+			case strings.Contains(name, "return_refund") || strings.Contains(name, "return_and_refund"):
+				if frac > out.ReturnRefundRate {
+					out.ReturnRefundRate = frac
+				}
+			case strings.Contains(name, "response_rate") || strings.Contains(name, "chat_response_rate"):
+				pct := val
+				if pct <= 1.0 && pct > 0 && !strings.Contains(unit, "%") {
+					pct = pct * 100.0
+				}
+				out.ChatResponseRate = pct
+			case strings.Contains(name, "response_time"):
+				mins := val
+				if strings.Contains(unit, "hour") || strings.Contains(unit, "hr") {
+					mins = val * 60.0
+				}
+				out.ChatResponseMins = mins
+			case strings.Contains(name, "shop_rating") || name == "rating" || strings.Contains(name, "customer_satisfaction"):
+				if val > 0 && val <= 5.0 {
+					out.ShopRating = val
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+// GetShopPenalty calls GET /api/v2/account_health/get_shop_penalty to fetch total active penalty points.
+func (p *Provider) GetShopPenalty(ctx context.Context, accountKey string) (int, error) {
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/account_health/get_shop_penalty", nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+		return 0, domain.NewUpstreamError(
+			domain.MarketplaceShopee,
+			res.StatusCode,
+			fmt.Sprintf("Falha ao consultar pontos de penalidade na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+			res.JSON,
+		)
+	}
+	root, _ := res.JSON.(map[string]any)
+	respObj, _ := root["response"].(map[string]any)
+	if respObj == nil {
+		return 0, nil
+	}
+	if pts, ok := respObj["penalty_points"].(map[string]any); ok {
+		return intVal(pts["overall_penalty_points"]), nil
+	}
+	return intVal(respObj["overall_penalty_points"]), nil
+}
+
+// GetItemList calls GET /api/v2/product/get_item_list with pagination up to maxIDs.
+// When maxIDs == 0, fetches only total_count with page_size=1.
+func (p *Provider) GetItemList(ctx context.Context, accountKey, itemStatus string, maxIDs int) ([]int64, int, error) {
+	pageSize := 100
+	if maxIDs == 0 {
+		pageSize = 1
+	} else if maxIDs > 0 && maxIDs < pageSize {
+		pageSize = maxIDs
+	}
+
+	offset := 0
+	total := 0
+	var ids []int64
+
+	for {
+		q := url.Values{}
+		q.Set("offset", strconv.Itoa(offset))
+		q.Set("page_size", strconv.Itoa(pageSize))
+		if strings.TrimSpace(itemStatus) != "" {
+			q.Set("item_status", strings.TrimSpace(itemStatus))
+		}
+
+		res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/product/get_item_list", q, nil)
+		if err != nil {
+			return ids, total, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+			return ids, total, domain.NewUpstreamError(
+				domain.MarketplaceShopee,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao listar anúncios da Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+				res.JSON,
+			)
+		}
+
+		var page struct {
+			Response struct {
+				Item []struct {
+					ItemID     int64  `json:"item_id"`
+					ItemStatus string `json:"item_status"`
+				} `json:"item"`
+				TotalCount  int  `json:"total_count"`
+				HasNextPage bool `json:"has_next_page"`
+				NextOffset  int  `json:"next_offset"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(res.RawBody, &page); err != nil {
+			return ids, total, fmt.Errorf("decode shopee get_item_list: %w", err)
+		}
+		total = page.Response.TotalCount
+		if maxIDs == 0 {
+			return nil, total, nil
+		}
+		for _, it := range page.Response.Item {
+			if it.ItemID > 0 {
+				ids = append(ids, it.ItemID)
+			}
+		}
+		if !page.Response.HasNextPage || len(page.Response.Item) == 0 || len(ids) >= maxIDs {
+			break
+		}
+		if page.Response.NextOffset > offset {
+			offset = page.Response.NextOffset
+		} else {
+			offset += len(page.Response.Item)
+		}
+	}
+
+	if maxIDs > 0 && len(ids) > maxIDs {
+		ids = ids[:maxIDs]
+	}
+	return ids, total, nil
+}
+
+// GetItemsBaseInfoBulk calls GET /api/v2/product/get_item_base_info in batches of 50 item IDs.
+func (p *Provider) GetItemsBaseInfoBulk(ctx context.Context, accountKey string, itemIDs []int64) ([]map[string]any, error) {
+	if len(itemIDs) == 0 {
+		return nil, nil
+	}
+	const batchSize = 50
+	out := make([]map[string]any, 0, len(itemIDs))
+
+	for start := 0; start < len(itemIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(itemIDs) {
+			end = len(itemIDs)
+		}
+		strIDs := make([]string, 0, end-start)
+		for _, id := range itemIDs[start:end] {
+			strIDs = append(strIDs, strconv.FormatInt(id, 10))
+		}
+		q := url.Values{}
+		q.Set("item_id_list", strings.Join(strIDs, ","))
+
+		res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/product/get_item_base_info", q, nil)
+		if err != nil {
+			return out, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+			return out, domain.NewUpstreamError(
+				domain.MarketplaceShopee,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao buscar detalhes dos anúncios Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+				res.JSON,
+			)
+		}
+		root, _ := res.JSON.(map[string]any)
+		respObj, _ := root["response"].(map[string]any)
+		items, _ := respObj["item_list"].([]any)
+		for _, entry := range items {
+			if m, ok := entry.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+	}
+	return out, nil
+}
+
+// GetItemsExtraInfoBulk calls GET /api/v2/product/get_item_extra_info in batches of 50 item IDs
+// to retrieve 30-day views, likes, cumulative sales, rating_star, and comment_count.
+func (p *Provider) GetItemsExtraInfoBulk(ctx context.Context, accountKey string, itemIDs []int64) (map[int64]ItemExtraInfo, error) {
+	out := make(map[int64]ItemExtraInfo, len(itemIDs))
+	if len(itemIDs) == 0 {
+		return out, nil
+	}
+	const batchSize = 50
+
+	for start := 0; start < len(itemIDs); start += batchSize {
+		end := start + batchSize
+		if end > len(itemIDs) {
+			end = len(itemIDs)
+		}
+		strIDs := make([]string, 0, end-start)
+		for _, id := range itemIDs[start:end] {
+			strIDs = append(strIDs, strconv.FormatInt(id, 10))
+		}
+		q := url.Values{}
+		q.Set("item_id_list", strings.Join(strIDs, ","))
+
+		res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/product/get_item_extra_info", q, nil)
+		if err != nil {
+			return out, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+			return out, domain.NewUpstreamError(
+				domain.MarketplaceShopee,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao buscar métricas extras dos produtos Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+				res.JSON,
+			)
+		}
+		var payload struct {
+			Response struct {
+				ItemList []ItemExtraInfo `json:"item_list"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+			return out, fmt.Errorf("decode shopee get_item_extra_info: %w", err)
+		}
+		for _, it := range payload.Response.ItemList {
+			out[it.ItemID] = it
+		}
+	}
+	return out, nil
+}
+
+// GetOrderListRange calls GET /api/v2/order/get_order_list across arbitrary windows by automatically
+// slicing into <= 14-day chunks (respecting Shopee's strict 15-day maximum time range per call).
+func (p *Provider) GetOrderListRange(ctx context.Context, accountKey string, from, to time.Time, maxOrders int) ([]OrderSummary, error) {
+	if maxOrders <= 0 {
+		maxOrders = 300
+	}
+	const maxChunk = 14 * 24 * time.Hour
+
+	seen := make(map[string]bool)
+	orders := make([]OrderSummary, 0, min(maxOrders, 100))
+
+	// Walk newest-first so if maxOrders is reached, we keep the most recent orders.
+	chunkEnd := to.UTC()
+	fromUTC := from.UTC()
+
+	for chunkEnd.After(fromUTC) && len(orders) < maxOrders {
+		chunkStart := chunkEnd.Add(-maxChunk)
+		if chunkStart.Before(fromUTC) {
+			chunkStart = fromUTC
+		}
+
+		cursor := ""
+		for len(orders) < maxOrders {
+			pageSize := 100
+			if rem := maxOrders - len(orders); rem < pageSize {
+				pageSize = rem
+			}
+			q := url.Values{}
+			q.Set("time_range_field", "create_time")
+			q.Set("time_from", strconv.FormatInt(chunkStart.Unix(), 10))
+			q.Set("time_to", strconv.FormatInt(chunkEnd.Unix(), 10))
+			q.Set("page_size", strconv.Itoa(pageSize))
+			q.Set("response_optional_fields", "order_status")
+			if cursor != "" {
+				q.Set("cursor", cursor)
+			}
+
+			res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/order/get_order_list", q, nil)
+			if err != nil {
+				return orders, err
+			}
+			if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+				return orders, domain.NewUpstreamError(
+					domain.MarketplaceShopee,
+					res.StatusCode,
+					fmt.Sprintf("Falha ao listar pedidos na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+					res.JSON,
+				)
+			}
+
+			var page struct {
+				Response struct {
+					More       bool           `json:"more"`
+					NextCursor string         `json:"next_cursor"`
+					OrderList  []OrderSummary `json:"order_list"`
+				} `json:"response"`
+			}
+			if err := json.Unmarshal(res.RawBody, &page); err != nil {
+				return orders, fmt.Errorf("decode shopee get_order_list: %w", err)
+			}
+			for _, o := range page.Response.OrderList {
+				if o.OrderSN != "" && !seen[o.OrderSN] {
+					seen[o.OrderSN] = true
+					orders = append(orders, o)
+				}
+			}
+			if !page.Response.More || page.Response.NextCursor == "" || len(page.Response.OrderList) == 0 {
+				break
+			}
+			cursor = page.Response.NextCursor
+		}
+
+		chunkEnd = chunkStart
+	}
+	return orders, nil
+}
+
+// GetOrdersDetailBulk calls GET /api/v2/order/get_order_detail in batches of 50 order_sns.
+func (p *Provider) GetOrdersDetailBulk(ctx context.Context, accountKey string, orderSNs []string) ([]OrderDetail, error) {
+	if len(orderSNs) == 0 {
+		return nil, nil
+	}
+	const batchSize = 50
+	out := make([]OrderDetail, 0, len(orderSNs))
+
+	for start := 0; start < len(orderSNs); start += batchSize {
+		end := start + batchSize
+		if end > len(orderSNs) {
+			end = len(orderSNs)
+		}
+		q := url.Values{}
+		q.Set("order_sn_list", strings.Join(orderSNs[start:end], ","))
+		q.Set("response_optional_fields", "item_list,total_amount,cancel_by,cancel_reason")
+
+		res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/order/get_order_detail", q, nil)
+		if err != nil {
+			return out, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+			return out, domain.NewUpstreamError(
+				domain.MarketplaceShopee,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao buscar detalhes dos pedidos na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+				res.JSON,
+			)
+		}
+
+		var payload struct {
+			Response struct {
+				OrderList []OrderDetail `json:"order_list"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+			return out, fmt.Errorf("decode shopee get_order_detail: %w", err)
+		}
+		out = append(out, payload.Response.OrderList...)
+	}
+	return out, nil
+}
+
+func extractShopeeMetricValue(m map[string]any) (float64, bool) {
+	for _, key := range []string{"current_period", "current_val", "value"} {
+		if raw, exists := m[key]; exists && raw != nil {
+			if f, ok := asFloat(raw); ok {
+				return f, true
+			}
+			if s, ok := raw.(string); ok {
+				s = strings.TrimSuffix(strings.TrimSpace(s), "%")
+				if f, err := strconv.ParseFloat(s, 64); err == nil {
+					return f, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func intVal(v any) int {
+	n, _ := asInt(v)
+	return n
+}
+
+func floatVal(v any) float64 {
+	f, _ := asFloat(v)
+	return f
+}

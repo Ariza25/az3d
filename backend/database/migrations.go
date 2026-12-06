@@ -66,6 +66,8 @@ func runAutoMigrate(db *gorm.DB) error {
 		&models.ChatConversation{},
 		&models.ChatMessage{},
 		&models.MarketplaceTrendingKeyword{},
+		&models.MarketplaceListingTemplate{},
+		&models.MarketplacePublishLog{},
 	)
 	if err != nil {
 		return err

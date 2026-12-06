@@ -29,6 +29,8 @@ import {
   MessageSquare,
   Tag,
   Wand2,
+  Send,
+  FileText,
 } from 'lucide-react';
 import { AdminModalView, AdminSection } from './components/AdminModalView';
 
@@ -76,6 +78,8 @@ const initialAdminSection = (): AdminSection => {
       'finance',
       'settings',
       'marketplaces',
+      'marketplace_publisher',
+      'marketplace_reports',
       'intelligence',
       'image_converter',
       'studio_3d',
@@ -123,7 +127,7 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
   const loadTenantData = async (section: AdminSection = activeTab) => {
     if (!activeTenant) return;
     try {
-      if (['dashboard', 'products', 'inventory', 'pricing', 'finance', 'marketplaces', 'intelligence'].includes(section)) {
+      if (['dashboard', 'products', 'inventory', 'pricing', 'finance', 'marketplaces', 'marketplace_publisher', 'intelligence'].includes(section)) {
         const prodData = await api.getAdminProducts(activeTenant.id);
         setProducts(prodData);
       }
@@ -293,22 +297,24 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
   const stockAdjustmentProduct = products.find((product) => product.id === stockAdjustment.product_id) || products[0];
 
   const tenantNavigation: TabItem<AdminSection>[] = [
-    { id: 'dashboard', label: 'Visão geral', icon: <BarChart3 className="h-4 w-4" /> },
-    { id: 'products', label: 'Produtos', icon: <Package className="h-4 w-4" />, badge: products.length },
-    { id: 'orders', label: 'Pedidos e envios', icon: <ShoppingBag className="h-4 w-4" />, badge: orders.length },
-    { id: 'promotions', label: 'Cupons & Promoções', icon: <Tag className="h-4 w-4" /> },
-    { id: 'chat', label: 'Mensagens & Chat', icon: <MessageSquare className="h-4 w-4" />, badge: unreadChatCount > 0 ? unreadChatCount : undefined },
-    { id: 'pipeline', label: 'Pipeline 3D', icon: <Clock className="h-4 w-4" /> },
-    { id: 'inventory', label: 'Estoque', icon: <Package className="h-4 w-4" />, badge: lowStockItems.length > 0 ? lowStockItems.length : undefined },
-    { id: 'filaments', label: 'Insumos 3D', icon: <Layers className="h-4 w-4" /> },
-    { id: 'pricing', label: 'Precificação', icon: <Calculator className="h-4 w-4" /> },
-    { id: 'finance', label: 'Financeiro', icon: <TrendingUp className="h-4 w-4" /> },
-    { id: 'marketplaces', label: 'Marketplaces', icon: <ShoppingCart className="h-4 w-4" /> },
-    { id: 'intelligence', label: 'ML Trends', icon: <TrendingUp className="h-4 w-4" /> },
-    { id: 'image_converter', label: 'Otimizador de Fotos', icon: <Sparkles className="h-4 w-4 text-laser-400" /> },
-    { id: 'studio_3d', label: 'Estúdio 3D (2D ➔ 3MF)', icon: <Wand2 className="h-4 w-4 text-emerald-500" /> },
-    { id: 'split_3mf', label: 'Divisor 3MF', icon: <Boxes className="h-4 w-4 text-cyan-600 dark:text-cyan-400" /> },
-    { id: 'settings', label: 'Configurações', icon: <Settings className="h-4 w-4" /> },
+    { id: 'dashboard', label: 'Visão geral', icon: <BarChart3 className="h-4 w-4" />, group: 'Loja & Vendas' },
+    { id: 'products', label: 'Produtos', icon: <Package className="h-4 w-4" />, badge: products.length, group: 'Loja & Vendas' },
+    { id: 'orders', label: 'Pedidos e envios', icon: <ShoppingBag className="h-4 w-4" />, badge: orders.length, group: 'Loja & Vendas' },
+    { id: 'promotions', label: 'Cupons & Promoções', icon: <Tag className="h-4 w-4" />, group: 'Loja & Vendas' },
+    { id: 'chat', label: 'Mensagens & Chat', icon: <MessageSquare className="h-4 w-4" />, badge: unreadChatCount > 0 ? unreadChatCount : undefined, group: 'Loja & Vendas' },
+    { id: 'pipeline', label: 'Pipeline 3D', icon: <Clock className="h-4 w-4" />, group: 'Produção & Finanças' },
+    { id: 'inventory', label: 'Estoque', icon: <Package className="h-4 w-4" />, badge: lowStockItems.length > 0 ? lowStockItems.length : undefined, group: 'Produção & Finanças' },
+    { id: 'filaments', label: 'Insumos 3D', icon: <Layers className="h-4 w-4" />, group: 'Produção & Finanças' },
+    { id: 'pricing', label: 'Precificação', icon: <Calculator className="h-4 w-4" />, group: 'Produção & Finanças' },
+    { id: 'finance', label: 'Financeiro', icon: <TrendingUp className="h-4 w-4" />, group: 'Produção & Finanças' },
+    { id: 'marketplaces', label: 'Conexões & Sync', icon: <ShoppingCart className="h-4 w-4" />, group: 'Marketplaces' },
+    { id: 'marketplace_publisher', label: 'Publicador & Moldes', icon: <Send className="h-4 w-4" />, group: 'Marketplaces' },
+    { id: 'marketplace_reports', label: 'Relatórios & PDF', icon: <FileText className="h-4 w-4" />, group: 'Marketplaces' },
+    { id: 'intelligence', label: 'ML Trends', icon: <TrendingUp className="h-4 w-4" />, group: 'Marketplaces' },
+    { id: 'image_converter', label: 'Otimizador de Fotos', icon: <Sparkles className="h-4 w-4 text-laser-400" />, group: 'Estúdio & Sistema' },
+    { id: 'studio_3d', label: 'Estúdio 3D (2D ➔ 3MF)', icon: <Wand2 className="h-4 w-4 text-emerald-500" />, group: 'Estúdio & Sistema' },
+    { id: 'split_3mf', label: 'Divisor 3MF', icon: <Boxes className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />, group: 'Estúdio & Sistema' },
+    { id: 'settings', label: 'Configurações', icon: <Settings className="h-4 w-4" />, group: 'Estúdio & Sistema' },
   ];
 
   return (
