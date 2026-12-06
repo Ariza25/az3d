@@ -47,6 +47,13 @@ cd frontend
 npm run build
 ```
 
+Maker Engine (Estúdio 3D Python / FastAPI):
+
+```bash
+cd maker-engine
+uv run --no-sync pytest -v
+```
+
 Docker:
 
 ```bash
@@ -66,6 +73,13 @@ Backend:
 - `backend/internal/marketplaces`: conectores de marketplace.
 - `backend/internal/carriers`: contratos e conectores de transportadora.
 - contas de transportadora ficam em `tenant_carrier_accounts`, com credenciais criptografadas.
+
+Maker Engine (ProjetoMaker 3D integrado):
+
+- `maker-engine/`: servico local Python 3.12 + FastAPI (`uv`) para CAD manifold (`vtracer` + `manifold3d`), litofania, Vasinhos Cozy SDF na GPU, IA volumetrica 360° e analise DFM.
+- `Iniciar-Maker-Engine.bat`: atalho Windows na raiz para iniciar o motor local em `http://127.0.0.1:8000`.
+- `stl/`: pasta local (ignorada pelo git) com modelos `.3mf`/`.stl` prontos e saidas do motor.
+- `.agents/rules/3d-print-preferences.md` e `.agents/skills/3d-print-geometry/SKILL.md`: regras de geometria CAD e preferencias sem AMS.
 
 Frontend:
 

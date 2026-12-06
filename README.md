@@ -35,11 +35,14 @@ Nao faz parte do escopo atual:
 ## Estrutura
 
 ```text
-backend/              API Go, banco, handlers, middlewares e integracoes
-frontend/             Store/admin React
-.github/workflows/    CI
-docker-compose.yml    Stack local/producao simples
-graphify-out/         Grafo local do codigo gerado pelo graphify
+backend/                  API Go, banco, handlers, middlewares e integracoes
+frontend/                 Store/admin React (inclui aba Estúdio 3D integrada)
+maker-engine/             Motor local Python 3.12 + FastAPI (ProjetoMaker 3D: CAD, DFM, Litofania, Cozy SDF e IA 360°)
+stl/                      Biblioteca local de arquivos .3MF/.STL (ignorada pelo Git)
+Iniciar-Maker-Engine.bat  Atalho Windows para iniciar o Maker Engine local na porta 8000
+.github/workflows/        CI
+docker-compose.yml        Stack local/producao simples
+graphify-out/             Grafo local do codigo gerado pelo graphify
 ```
 
 ## Variaveis De Ambiente
@@ -127,6 +130,21 @@ npm run dev
 ```
 
 A store/admin ficam em `http://localhost:5173`. Cada loja publica usa URL propria por slug, por exemplo `http://localhost:5173/az3d/store`.
+
+### Estúdio 3D Maker Engine (ProjetoMaker 3D)
+
+O motor local em Python (`maker-engine/`) alimenta a aba **Estúdio 3D** do painel Admin com vetorização Bézier (`vtracer`), extrusão booleana estanque (`manifold3d`), Litofania, Vasinhos Cozy (CAD SDF GPU), IA 360° (Hunyuan3D-2 / Tripo3D / Meshy) e Análise DFM automática.
+
+- **Atalho 1 clique (Windows):** execute `Iniciar-Maker-Engine.bat` na raiz do repositório.
+- **Manualmente:**
+
+```powershell
+cd maker-engine
+uv sync --extra gpu
+uv run --no-sync uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+Os modelos prontos e exportados ficam centralizados em `stl/` (pasta local ignorada pelo Git). Quando o motor local estiver desligado, a aba **Estúdio 3D** também oferece o **Modo Rápido (Navegador)** para relevos e litofanias instantâneos em WebGL.
 
 ### Docker Compose
 

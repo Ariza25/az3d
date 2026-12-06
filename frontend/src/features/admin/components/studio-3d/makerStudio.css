@@ -1,0 +1,251 @@
+/* Scoped design tokens & modern web primitives for the integrated Maker 3D Studio */
+
+:root {
+  color-scheme: light dark;
+}
+
+.maker-studio,
+dialog.maker-dialog {
+  --maker-bg-canvas-light: #f1f5f9;
+  --maker-bg-canvas-dark: #0b0f17;
+
+  --maker-bg-panel-light: #ffffff;
+  --maker-bg-panel-dark: #111827;
+
+  --maker-bg-elevated-light: #f8fafc;
+  --maker-bg-elevated-dark: #1a2335;
+
+  --maker-border-light: #cbd5e1;
+  --maker-border-dark: #263248;
+
+  --maker-text-primary-light: #0f172a;
+  --maker-text-primary-dark: #f1f5f9;
+
+  --maker-text-secondary-light: #475569;
+  --maker-text-secondary-dark: #94a3b8;
+
+  --maker-accent-light: #0284c7;
+  --maker-accent-dark: #38bdf8;
+  --maker-accent-hover-light: #0369a1;
+  --maker-accent-hover-dark: #0ea5e9;
+  --maker-accent-fg-light: #ffffff;
+  --maker-accent-fg-dark: #04131c;
+
+  --maker-success-light: #15803d;
+  --maker-success-dark: #4ade80;
+  --maker-warning-light: #b45309;
+  --maker-warning-dark: #fbbf24;
+  --maker-danger-light: #b91c1c;
+  --maker-danger-dark: #f87171;
+
+  --maker-scrollbar-track-light: #e2e8f0;
+  --maker-scrollbar-track-dark: #111827;
+  --maker-scrollbar-thumb-light: #64748b;
+  --maker-scrollbar-thumb-dark: #475569;
+
+  /* Default dark theme tokens (matches AZ3D default dark mode) */
+  --maker-bg-canvas: var(--maker-bg-canvas-dark);
+  --maker-bg-panel: var(--maker-bg-panel-dark);
+  --maker-bg-elevated: var(--maker-bg-elevated-dark);
+  --maker-border: var(--maker-border-dark);
+  --maker-text-primary: var(--maker-text-primary-dark);
+  --maker-text-secondary: var(--maker-text-secondary-dark);
+  --maker-accent: var(--maker-accent-dark);
+  --maker-accent-hover: var(--maker-accent-hover-dark);
+  --maker-accent-fg: var(--maker-accent-fg-dark);
+  --maker-success: var(--maker-success-dark);
+  --maker-warning: var(--maker-warning-dark);
+  --maker-danger: var(--maker-danger-dark);
+  --maker-scrollbar-track: var(--maker-scrollbar-track-dark);
+  --maker-scrollbar-thumb: var(--maker-scrollbar-thumb-dark);
+
+  color: var(--maker-text-primary);
+  accent-color: var(--maker-accent);
+}
+
+html.light .maker-studio,
+[data-theme="light"] .maker-studio,
+html.light dialog.maker-dialog,
+[data-theme="light"] dialog.maker-dialog {
+  color-scheme: light;
+  --maker-bg-canvas: var(--maker-bg-canvas-light);
+  --maker-bg-panel: var(--maker-bg-panel-light);
+  --maker-bg-elevated: var(--maker-bg-elevated-light);
+  --maker-border: var(--maker-border-light);
+  --maker-text-primary: var(--maker-text-primary-light);
+  --maker-text-secondary: var(--maker-text-secondary-light);
+  --maker-accent: var(--maker-accent-light);
+  --maker-accent-hover: var(--maker-accent-hover-light);
+  --maker-accent-fg: var(--maker-accent-fg-light);
+  --maker-success: var(--maker-success-light);
+  --maker-warning: var(--maker-warning-light);
+  --maker-danger: var(--maker-danger-light);
+  --maker-scrollbar-track: var(--maker-scrollbar-track-light);
+  --maker-scrollbar-thumb: var(--maker-scrollbar-thumb-light);
+  accent-color: var(--maker-accent);
+}
+
+html.dark .maker-studio,
+[data-theme="dark"] .maker-studio,
+html.dark dialog.maker-dialog,
+[data-theme="dark"] dialog.maker-dialog {
+  color-scheme: dark;
+  accent-color: var(--maker-accent);
+}
+
+/* Prevent AZ3D global light-mode input override from boxing range sliders & color swatches */
+.maker-studio input[type="range"],
+.maker-studio input[type="color"] {
+  background-color: transparent !important;
+  border-color: transparent !important;
+}
+
+.maker-surface-panel {
+  background-color: var(--maker-bg-panel);
+  border-color: var(--maker-border);
+  color: var(--maker-text-primary);
+}
+
+.maker-surface-elevated {
+  background-color: var(--maker-bg-elevated);
+  border-color: var(--maker-border);
+  color: var(--maker-text-primary);
+}
+
+.maker-surface-glass {
+  background-color: var(--maker-bg-panel);
+  border-color: var(--maker-border);
+  color: var(--maker-text-primary);
+}
+
+@supports (background-color: color-mix(in srgb, white 90%, transparent)) {
+  .maker-surface-glass {
+    background-color: color-mix(in srgb, var(--maker-bg-panel) 90%, transparent);
+  }
+}
+
+.maker-text-muted {
+  color: var(--maker-text-secondary);
+}
+
+.maker-btn-primary {
+  background-color: var(--maker-accent);
+  color: var(--maker-accent-fg);
+  min-block-size: 38px;
+}
+
+.maker-btn-primary:hover:not(:disabled) {
+  background-color: var(--maker-accent-hover);
+}
+
+/* Custom scrollable panels (never animate scrollbar-color) */
+.maker-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--maker-scrollbar-thumb) var(--maker-scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .maker-scroll {
+    scrollbar-width: auto;
+  }
+  .maker-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  .maker-scroll::-webkit-scrollbar-track {
+    background: var(--maker-scrollbar-track);
+  }
+  .maker-scroll::-webkit-scrollbar-thumb {
+    background: var(--maker-scrollbar-thumb);
+    border-radius: 4px;
+  }
+}
+
+/* Accessible focus indicator inside Maker Studio */
+.maker-studio :where(button, a, input, select, textarea, [tabindex]):focus-visible,
+dialog.maker-dialog :where(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--maker-accent);
+  outline-offset: 2px;
+}
+
+/* Native <dialog> modal scroll containment (top-level per modern-web-guidance) */
+dialog.maker-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--maker-border);
+  border-radius: 1rem;
+  background: var(--maker-bg-panel);
+  color: var(--maker-text-primary);
+  max-width: min(660px, calc(100vw - 2rem));
+  width: 100%;
+  max-height: calc(100vh - 3rem);
+  overflow: auto;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+}
+
+dialog.maker-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(2, 6, 23, 0.68);
+  backdrop-filter: blur(4px);
+}
+
+/* Native <progress> custom styling */
+progress.maker-progress {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  border-radius: 1e5px;
+  background: var(--maker-border);
+  block-size: 8px;
+}
+
+progress.maker-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.maker-progress::-webkit-progress-value {
+  background: var(--maker-accent);
+  border-radius: 1e5px;
+  transition: inline-size 0.3s;
+}
+
+progress.maker-progress::-moz-progress-bar {
+  background: var(--maker-accent);
+  border-radius: 1e5px;
+  transition: inline-size 0.3s;
+}
+
+/* Native <details> progressive disclosure */
+details.maker-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.maker-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.maker-disclosure::details-content {
+    transition: block-size, content-visibility, display;
+    transition-duration: 0.25s;
+    transition-timing-function: ease-in-out;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Visually hidden helper */
+.maker-visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
