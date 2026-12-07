@@ -12,6 +12,7 @@ import (
 
 	"az3d-backend/config"
 	hubdomain "az3d-backend/internal/marketplacehub/domain"
+	"az3d-backend/models"
 
 	"github.com/gin-gonic/gin"
 )
@@ -295,5 +296,116 @@ func TestMarketplaceHubRenderPDFAndParseURLs(t *testing.T) {
 	}
 	if disp := recPDF.Header().Get("Content-Disposition"); !strings.Contains(disp, "relatorio-mercadolivre-az3d_studio") {
 		t.Fatalf("unexpected Content-Disposition: %q", disp)
+	}
+}
+
+func TestAZ3DFinancialEnrichmentAndSyncedOrdersFallback(t *testing.T) {
+	report := hubdomain.StoreMetricsReport{
+		Marketplace: hubdomain.MarketplaceMercadoLivre,
+		PeriodDays:  30,
+		Traffic: hubdomain.TrafficMetrics{
+			TotalVisits: 200,
+		},
+		Items: []hubdomain.ListingMetric{
+			{
+				ID:                "MLB100",
+				Title:             "Kit Vasos Decorativos",
+				Price:             64.90,
+				AvailableQuantity: 10,
+				SoldQuantity:      25,
+				PeriodVisits:      100,
+			},
+			{
+				ID:                "MLB200",
+				SellerSKU:         "VASO-BEGE",
+				Title:             "Vasinho Cafezinho",
+				Price:             30.90,
+				AvailableQuantity: 5,
+				SoldQuantity:      12,
+				PeriodVisits:      50,
+			},
+		},
+	}
+
+	extOrders := []models.ExternalMarketplaceOrder{
+		{
+			ExternalOrderID: "9001",
+			ExternalStatus:  "paid",
+			Currency:        "BRL",
+			GrossAmount:     129.80,
+			MarketplaceFees: 23.36,
+			ShippingCost:    18.00,
+			DiscountAmount:  5.00,
+			Items: []models.ExternalMarketplaceOrderItem{
+				{
+					ExternalItemID: "MLB100",
+					Quantity:       2,
+					UnitPrice:      64.90,
+					GrossAmount:    129.80,
+					FeeAmount:      23.36,
+					DiscountAmount: 5.00,
+				},
+			},
+		},
+		{
+			ExternalOrderID: "9002",
+			ExternalStatus:  "paid",
+			Currency:        "BRL",
+			GrossAmount:     30.90,
+			MarketplaceFees: 6.18,
+			Items: []models.ExternalMarketplaceOrderItem{
+				{
+					ExternalItemID: "MLB200",
+					Quantity:       1,
+					UnitPrice:      30.90,
+					GrossAmount:    30.90,
+					FeeAmount:      6.18,
+				},
+			},
+		},
+	}
+
+	applySyncedOrdersToReport(&report, extOrders)
+	applyAZ3DFinancialEnrichment(
+		&report,
+		map[string]uint{"MLB100": 10},
+		map[string]uint{"vaso-bege": 20},
+		map[uint]float64{10: 14.50, 20: 7.00},
+		15.00, // fixed monthly cost (30d -> 15.00)
+	)
+
+	if report.Sales.DataSource != "az3d_synced_orders" {
+		t.Errorf("DataSource = %q, want az3d_synced_orders", report.Sales.DataSource)
+	}
+	if report.Sales.PaidOrders != 2 || report.Sales.UnitsSold != 3 {
+		t.Errorf("PaidOrders=%d UnitsSold=%d, want 2 and 3", report.Sales.PaidOrders, report.Sales.UnitsSold)
+	}
+	if report.Sales.GrossRevenue != 160.70 {
+		t.Errorf("GrossRevenue = %.2f, want 160.70", report.Sales.GrossRevenue)
+	}
+	if report.Sales.TotalMarketplaceCosts != 52.54 {
+		t.Errorf("TotalMarketplaceCosts = %.2f, want 52.54", report.Sales.TotalMarketplaceCosts)
+	}
+	if report.Sales.NetRevenue != 108.16 {
+		t.Errorf("NetRevenue = %.2f, want 108.16", report.Sales.NetRevenue)
+	}
+	// Product cost: 2 * 14.50 + 1 * 7.00 = 36.00; Fixed period = 15.00 -> NetProfit = 108.16 - 36.00 - 15.00 = 57.16
+	if report.Sales.TotalProductCost != 36.00 {
+		t.Errorf("TotalProductCost = %.2f, want 36.00", report.Sales.TotalProductCost)
+	}
+	if report.Sales.NetProfit != 57.16 {
+		t.Errorf("NetProfit = %.2f, want 57.16", report.Sales.NetProfit)
+	}
+	if report.Sales.CostCoveragePct != 100 {
+		t.Errorf("CostCoveragePct = %.2f, want 100", report.Sales.CostCoveragePct)
+	}
+	if report.Catalog.TotalStockUnits != 15 || report.Catalog.InventoryRetailValue != 803.50 {
+		t.Errorf("Catalog inventory = %d / %.2f, want 15 / 803.50", report.Catalog.TotalStockUnits, report.Catalog.InventoryRetailValue)
+	}
+	if !report.Items[0].HasProductCost || report.Items[0].PeriodNetProfit != 54.44 {
+		t.Errorf("MLB100 financials unexpected: %+v", report.Items[0])
+	}
+	if !report.Items[1].HasProductCost || report.Items[1].PeriodNetProfit != 17.72 {
+		t.Errorf("MLB200 financials unexpected: %+v", report.Items[1])
 	}
 }

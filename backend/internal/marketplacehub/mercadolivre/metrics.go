@@ -3,6 +3,7 @@ package mercadolivre
 import (
 	"context"
 	"fmt"
+	"log"
 	"math"
 	"net/url"
 	"sort"
@@ -70,21 +71,22 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	// 2. Gather store-level summaries concurrently.
 	var (
-		mu             sync.Mutex
-		wg             sync.WaitGroup
-		activeRes      SellerItemsSearchResult
-		pausedRes      SellerItemsSearchResult
-		reviewRes      SellerItemsSearchResult
-		closedRes      SellerItemsSearchResult
-		missingGTINRes SellerItemsSearchResult
-		unhealthyRes   SellerItemsSearchResult
-		warningRes     SellerItemsSearchResult
-		visitsRes      UserVisitsWindowResult
-		orders         []OrderRecord
-		ordersTotal    int
-		unansweredQs   []QuestionRecord
-		unansweredTot  int
-		answeredQs     []QuestionRecord
+		mu              sync.Mutex
+		wg              sync.WaitGroup
+		activeRes       SellerItemsSearchResult
+		pausedRes       SellerItemsSearchResult
+		reviewRes       SellerItemsSearchResult
+		closedRes       SellerItemsSearchResult
+		missingGTINRes  SellerItemsSearchResult
+		unhealthyRes    SellerItemsSearchResult
+		warningRes      SellerItemsSearchResult
+		visitsRes       UserVisitsWindowResult
+		orders          []OrderRecord
+		ordersTotal     int
+		ordersAvailable bool
+		unansweredQs    []QuestionRecord
+		unansweredTot   int
+		answeredQs      []QuestionRecord
 	)
 
 	addWarn := func(msg string) {
@@ -180,6 +182,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		}
 		orders = list
 		ordersTotal = total
+		ordersAvailable = true
 	})
 	runAsync(func() {
 		list, total, e := p.SearchSellerQuestions(ctx, accountKey, userID, "UNANSWERED", 50)
@@ -201,17 +204,31 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	wg.Wait()
 
+	// 2b. Enrich paid orders with real seller shipping costs (/shipments/{id}/costs)
+	// and seller-funded discounts (/orders/{id}/discounts).
+	if len(orders) > 0 {
+		p.EnrichOrdersFinancials(ctx, accountKey, userID, orders)
+	}
+
 	// 3. Populate traffic, sales, and questions aggregates.
 	report.Traffic = buildTrafficMetrics(visitsRes, days)
-	salesMetrics, itemSalesMap := buildSalesMetrics(orders, ordersTotal, report.Traffic.TotalVisits)
+	salesMetrics, itemSalesMap := buildSalesMetrics(orders, ordersTotal, report.Traffic.TotalVisits, ordersAvailable)
 	report.Sales = salesMetrics
 
-	// 4. Prioritize which item IDs to fetch in detail (unhealthy + warning + active up to maxItems).
+	// 4. Prioritize which item IDs to fetch in detail (unhealthy + warning + sold in period + active up to maxItems).
 	unhealthySet := toSet(unhealthyRes.Results)
 	warningSet := toSet(warningRes.Results)
 	missingGTINSet := toSet(missingGTINRes.Results)
 
-	targetIDs := mergeUniqueIDs(maxItems, unhealthyRes.Results, warningRes.Results, activeRes.Results)
+	soldItemIDs := make([]string, 0, len(itemSalesMap))
+	for id := range itemSalesMap {
+		soldItemIDs = append(soldItemIDs, id)
+	}
+	sort.Slice(soldItemIDs, func(i, j int) bool {
+		return itemSalesMap[soldItemIDs[i]].Revenue > itemSalesMap[soldItemIDs[j]].Revenue
+	})
+
+	targetIDs := mergeUniqueIDs(maxItems, unhealthyRes.Results, warningRes.Results, soldItemIDs, activeRes.Results)
 
 	rawItems, bulkErr := p.GetItemsBulk(ctx, accountKey, targetIDs)
 	if bulkErr != nil {
@@ -241,7 +258,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		if it.PeriodVisits > 0 && it.PeriodOrders > 0 {
 			it.ConversionRatePct = round2(float64(it.PeriodOrders) * 100.0 / float64(it.PeriodVisits))
 		}
-		it.AttentionReasons = evaluateAttentionReasons(*it)
+		it.AttentionReasons = evaluateAttentionReasons(*it, ordersAvailable)
 	}
 
 	// 6. Build Catalog Summary.
@@ -253,6 +270,11 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	// 7. Run Improvement Recommendations Engine.
 	report.Recommendations = BuildRecommendations(report)
 	sort.Strings(report.Warnings)
+
+	log.Printf("ml_metrics: seller=%s days=%d active=%d analyzed=%d orders_ok=%t orders=%d paid=%d units=%d gross=%.2f fees=%.2f ship=%.2f net_rev=%.2f visits=%d warnings=%d",
+		userID, days, activeRes.Total, len(itemMetrics), ordersAvailable, len(orders), report.Sales.PaidOrders, report.Sales.UnitsSold,
+		report.Sales.GrossRevenue, report.Sales.TotalSaleFees, report.Sales.TotalShippingCost, report.Sales.NetRevenue,
+		report.Traffic.TotalVisits, len(report.Warnings))
 
 	return report, nil
 }
@@ -452,15 +474,21 @@ func buildTrafficMetrics(res UserVisitsWindowResult, days int) domain.TrafficMet
 }
 
 type itemSalesAgg struct {
-	Orders  int
-	Units   int
-	Revenue float64
+	Orders       int
+	Units        int
+	Revenue      float64
+	SaleFees     float64
+	ShippingCost float64
+	Discounts    float64
 }
 
-func buildSalesMetrics(orders []OrderRecord, totalOrders int, totalVisits int) (domain.SalesMetrics, map[string]*itemSalesAgg) {
+func buildSalesMetrics(orders []OrderRecord, totalOrders int, totalVisits int, ordersAvailable bool) (domain.SalesMetrics, map[string]*itemSalesAgg) {
 	out := domain.SalesMetrics{
 		PeriodOrders: max(totalOrders, len(orders)),
 		CurrencyID:   "BRL",
+	}
+	if ordersAvailable {
+		out.DataSource = "live_api"
 	}
 	perItem := make(map[string]*itemSalesAgg)
 
@@ -474,25 +502,92 @@ func buildSalesMetrics(orders []OrderRecord, totalOrders int, totalVisits int) (
 			continue
 		}
 		out.PaidOrders++
-		orderRev := o.PaidAmount
+
+		itemsGross := 0.0
+		itemSaleFeesSum := 0.0
+		itemLineGross := make([]float64, len(o.OrderItems))
+		itemLineQty := make([]int, len(o.OrderItems))
+		for idx, oi := range o.OrderItems {
+			qty := oi.Quantity
+			if qty <= 0 {
+				qty = 1
+			}
+			up := oi.UnitPrice
+			if up <= 0 {
+				up = oi.FullUnitPrice
+			}
+			g := up * float64(qty)
+			itemLineQty[idx] = qty
+			itemLineGross[idx] = g
+			itemsGross += g
+			itemSaleFeesSum += oi.SaleFee * float64(qty)
+		}
+
+		orderRev := itemsGross
+		if orderRev <= 0 {
+			orderRev = o.PaidAmount
+		}
 		if orderRev <= 0 {
 			orderRev = o.TotalAmount
 		}
 		out.GrossRevenue += orderRev
 
-		seenItemsInOrder := make(map[string]bool)
-		for _, oi := range o.OrderItems {
-			qty := oi.Quantity
-			if qty <= 0 {
-				qty = 1
+		paymentFeeTotal := 0.0
+		for _, pay := range o.Payments {
+			if pay.MarketplaceFee > 0 {
+				paymentFeeTotal += pay.MarketplaceFee
 			}
+		}
+		usePaymentFeeFallback := itemSaleFeesSum <= 0 && paymentFeeTotal > 0
+		if usePaymentFeeFallback {
+			out.TotalSaleFees += paymentFeeTotal
+		} else {
+			out.TotalSaleFees += itemSaleFeesSum
+		}
+		out.TotalShippingCost += o.SellerShippingCost
+		out.TotalDiscounts += o.SellerDiscountTotal
+
+		// Track per-item explicit seller discounts so multi-line orders with the same item_id aren't double-counted.
+		remainingItemDisc := make(map[string]float64, len(o.SellerDiscountByItem))
+		for k, v := range o.SellerDiscountByItem {
+			remainingItemDisc[k] = v
+		}
+
+		seenItemsInOrder := make(map[string]bool)
+		itemCount := len(o.OrderItems)
+		for idx, oi := range o.OrderItems {
+			qty := itemLineQty[idx]
+			gross := itemLineGross[idx]
 			out.UnitsSold += qty
-			out.TotalSaleFees += oi.SaleFee * float64(qty)
 
 			itemID := oi.Item.ID
 			if itemID == "" {
 				continue
 			}
+
+			share := 0.0
+			if itemsGross > 0 {
+				share = gross / itemsGross
+			} else if itemCount > 0 {
+				share = 1.0 / float64(itemCount)
+			}
+
+			fee := oi.SaleFee * float64(qty)
+			if usePaymentFeeFallback {
+				fee = paymentFeeTotal * share
+			}
+			ship := o.SellerShippingCost * share
+
+			disc := 0.0
+			if len(remainingItemDisc) > 0 {
+				if v, ok := remainingItemDisc[itemID]; ok && v > 0 {
+					disc = v
+					delete(remainingItemDisc, itemID)
+				}
+			} else if o.SellerDiscountTotal > 0 {
+				disc = o.SellerDiscountTotal * share
+			}
+
 			agg, ok := perItem[itemID]
 			if !ok {
 				agg = &itemSalesAgg{}
@@ -503,20 +598,38 @@ func buildSalesMetrics(orders []OrderRecord, totalOrders int, totalVisits int) (
 				seenItemsInOrder[itemID] = true
 			}
 			agg.Units += qty
-			agg.Revenue += oi.UnitPrice * float64(qty)
+			agg.Revenue += gross
+			agg.SaleFees += fee
+			agg.ShippingCost += ship
+			agg.Discounts += disc
 		}
 	}
 
 	out.GrossRevenue = round2(out.GrossRevenue)
 	out.TotalSaleFees = round2(out.TotalSaleFees)
+	out.TotalShippingCost = round2(out.TotalShippingCost)
+	out.TotalDiscounts = round2(out.TotalDiscounts)
+	out.TotalMarketplaceCosts = round2(out.TotalSaleFees + out.TotalShippingCost + out.TotalDiscounts)
+	out.NetRevenue = round2(out.GrossRevenue - out.TotalMarketplaceCosts)
+	out.ContributionProfit = out.NetRevenue
+	out.NetProfit = out.NetRevenue
+
 	if out.PaidOrders > 0 {
 		out.AvgTicket = round2(out.GrossRevenue / float64(out.PaidOrders))
 	}
 	if out.GrossRevenue > 0 {
 		out.FeeSharePct = round2(out.TotalSaleFees * 100.0 / out.GrossRevenue)
+		out.MarketplaceCostPct = round2(out.TotalMarketplaceCosts * 100.0 / out.GrossRevenue)
+		out.NetRevenuePct = round2(out.NetRevenue * 100.0 / out.GrossRevenue)
+		out.NetMarginPct = round2(out.NetProfit * 100.0 / out.GrossRevenue)
 	}
-	if totalVisits > 0 && out.PaidOrders > 0 {
-		out.ConversionRatePct = round2(float64(out.PaidOrders) * 100.0 / float64(totalVisits))
+	if totalVisits > 0 {
+		if out.PaidOrders > 0 {
+			out.ConversionRatePct = round2(float64(out.PaidOrders) * 100.0 / float64(totalVisits))
+		}
+		if out.GrossRevenue > 0 {
+			out.RevenuePerVisit = round2(out.GrossRevenue / float64(totalVisits))
+		}
 	}
 	return out, perItem
 }
@@ -596,6 +709,7 @@ func parseListingMetric(raw map[string]any, unhealthySet, warningSet, missingGTI
 	lm := domain.ListingMetric{
 		ID:                id,
 		UserProductID:     asString(raw["user_product_id"]),
+		SellerSKU:         strings.TrimSpace(asString(raw["seller_custom_field"])),
 		Title:             firstNonEmpty(asString(raw["title"]), asString(raw["family_name"]), id),
 		Status:            asString(raw["status"]),
 		CategoryID:        asString(raw["category_id"]),
@@ -620,7 +734,7 @@ func parseListingMetric(raw map[string]any, unhealthySet, warningSet, missingGTI
 		lm.PictureCount = len(pics)
 	}
 
-	// Detect GTIN presence from attributes and cross-check missing_product_identifiers filter.
+	// Detect GTIN presence and SELLER_SKU from attributes and cross-check missing_product_identifiers filter.
 	hasGTINAttr := false
 	if attrs, ok := raw["attributes"].([]any); ok {
 		for _, a := range attrs {
@@ -629,11 +743,13 @@ func parseListingMetric(raw map[string]any, unhealthySet, warningSet, missingGTI
 				continue
 			}
 			aid := strings.ToUpper(asString(am["id"]))
+			val := strings.TrimSpace(asString(am["value_name"]))
 			if aid == "GTIN" || aid == "EAN" || aid == "UPC" {
-				if strings.TrimSpace(asString(am["value_name"])) != "" {
+				if val != "" {
 					hasGTINAttr = true
-					break
 				}
+			} else if aid == "SELLER_SKU" && lm.SellerSKU == "" && val != "" {
+				lm.SellerSKU = val
 			}
 		}
 	}
@@ -652,6 +768,15 @@ func parseListingMetric(raw map[string]any, unhealthySet, warningSet, missingGTI
 		lm.PeriodOrders = agg.Orders
 		lm.PeriodUnits = agg.Units
 		lm.PeriodRevenue = round2(agg.Revenue)
+		lm.PeriodSaleFees = round2(agg.SaleFees)
+		lm.PeriodShippingCost = round2(agg.ShippingCost)
+		lm.PeriodDiscounts = round2(agg.Discounts)
+		lm.PeriodMarketplaceCosts = round2(lm.PeriodSaleFees + lm.PeriodShippingCost + lm.PeriodDiscounts)
+		lm.PeriodNetRevenue = round2(lm.PeriodRevenue - lm.PeriodMarketplaceCosts)
+		lm.PeriodNetProfit = lm.PeriodNetRevenue
+		if lm.PeriodRevenue > 0 {
+			lm.ProfitMarginPct = round2(lm.PeriodNetProfit * 100.0 / lm.PeriodRevenue)
+		}
 	}
 	return lm
 }
@@ -691,7 +816,7 @@ func extractPendingPerformanceActions(perf *ItemPerformanceResult) []string {
 	return actions
 }
 
-func evaluateAttentionReasons(it domain.ListingMetric) []string {
+func evaluateAttentionReasons(it domain.ListingMetric, ordersAvailable bool) []string {
 	reasons := make([]string, 0)
 	if it.HealthGauge == "unhealthy" {
 		reasons = append(reasons, "Perdendo exposição (reclamações/cancelamentos)")
@@ -701,10 +826,12 @@ func evaluateAttentionReasons(it domain.ListingMetric) []string {
 	if it.QualityScore != nil && *it.QualityScore < 70 {
 		reasons = append(reasons, fmt.Sprintf("Qualidade baixa (%.0f/100)", *it.QualityScore))
 	}
-	if it.PeriodVisits >= 40 && it.PeriodOrders == 0 {
-		reasons = append(reasons, fmt.Sprintf("%d visitas sem venda no período", it.PeriodVisits))
-	} else if it.PeriodVisits >= 80 && it.ConversionRatePct < 1.5 {
-		reasons = append(reasons, fmt.Sprintf("Conversão baixa (%.2f%% em %d visitas)", it.ConversionRatePct, it.PeriodVisits))
+	if ordersAvailable {
+		if it.PeriodVisits >= 40 && it.PeriodOrders == 0 {
+			reasons = append(reasons, fmt.Sprintf("%d visitas sem venda no período", it.PeriodVisits))
+		} else if it.PeriodVisits >= 80 && it.ConversionRatePct < 1.5 {
+			reasons = append(reasons, fmt.Sprintf("Conversão baixa (%.2f%% em %d visitas)", it.ConversionRatePct, it.PeriodVisits))
+		}
 	}
 	if !it.HasGTIN {
 		reasons = append(reasons, "Sem GTIN/EAN")
@@ -734,6 +861,9 @@ func buildCatalogSummary(active, paused, underReview, closed, missingGTIN, unhea
 	var scoreSum float64
 	localMissingGTIN := 0
 	for _, it := range items {
+		out.TotalStockUnits += it.AvailableQuantity
+		out.InventoryRetailValue += it.Price * float64(it.AvailableQuantity)
+		out.HistoricUnitsSold += it.SoldQuantity
 		if it.FreeShipping {
 			out.FreeShippingCount++
 		}
@@ -785,6 +915,7 @@ func buildCatalogSummary(active, paused, underReview, closed, missingGTIN, unhea
 	if out.QualityEvaluatedCount > 0 {
 		out.AvgQualityScore = round2(scoreSum / float64(out.QualityEvaluatedCount))
 	}
+	out.InventoryRetailValue = round2(out.InventoryRetailValue)
 	return out
 }
 
@@ -1028,11 +1159,13 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 		})
 	}
 
-	// 3. High Traffic x Low Conversion listings.
+	// 3. High Traffic x Low Conversion listings (only when period orders were actually collected).
 	var lowConvItems []domain.ListingMetric
-	for _, it := range r.Items {
-		if (it.PeriodVisits >= 40 && it.PeriodOrders == 0) || (it.PeriodVisits >= 80 && it.ConversionRatePct < 1.5) {
-			lowConvItems = append(lowConvItems, it)
+	if r.Sales.DataSource != "" || r.Sales.PaidOrders > 0 {
+		for _, it := range r.Items {
+			if (it.PeriodVisits >= 40 && it.PeriodOrders == 0) || (it.PeriodVisits >= 80 && it.ConversionRatePct < 1.5) {
+				lowConvItems = append(lowConvItems, it)
+			}
 		}
 	}
 	if len(lowConvItems) > 0 {

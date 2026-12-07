@@ -2,21 +2,26 @@ import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowUpDown,
   Award,
   BarChart3,
   ChevronLeft,
   ChevronRight,
+  Coins,
   Download,
   ExternalLink,
   Eye,
   FileText,
+  History,
   MessageCircleQuestion,
   Package,
+  Percent,
   RefreshCw,
   Search,
   ShoppingBag,
   Sparkles,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
 import { HubImprovementRecommendation, HubListingMetric, HubStoreMetricsReport } from '../../../../types';
 import { api } from '../../../../services/api';
@@ -53,6 +58,17 @@ const PRIORITY_STYLES: Record<string, { label: string; cls: string }> = {
 const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 type AttentionFilter = 'all' | 'stock' | 'photos' | 'gtin' | 'exposure';
+type PerformanceSort = 'revenue' | 'profit' | 'units' | 'visits' | 'conversion' | 'historic';
+
+const itemMarketplaceCosts = (item: HubListingMetric) =>
+  item.period_marketplace_costs ??
+  (item.period_sale_fees || 0) + (item.period_shipping_cost || 0) + (item.period_discounts || 0);
+
+const itemNetRevenue = (item: HubListingMetric) =>
+  item.period_net_revenue ?? Math.max(0, (item.period_revenue || 0) - itemMarketplaceCosts(item));
+
+const itemNetProfit = (item: HubListingMetric) =>
+  item.period_net_profit ?? itemNetRevenue(item) - (item.period_product_cost || 0);
 
 interface TablePaginationProps {
   label: string;
@@ -185,6 +201,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   // Pagination & filtering state for both listing tables
   const [perfSearch, setPerfSearch] = useState('');
+  const [perfSort, setPerfSort] = useState<PerformanceSort>('revenue');
   const [perfPage, setPerfPage] = useState(1);
   const [perfPageSize, setPerfPageSize] = useState<number>(10);
 
@@ -202,6 +219,26 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     if (!report) return [];
     const base = report.items && report.items.length > 0 ? [...report.items] : [...(report.top_performers || [])];
     base.sort((a, b) => {
+      switch (perfSort) {
+        case 'profit':
+          if (itemNetProfit(b) !== itemNetProfit(a)) return itemNetProfit(b) - itemNetProfit(a);
+          break;
+        case 'units':
+          if (b.period_units !== a.period_units) return b.period_units - a.period_units;
+          break;
+        case 'visits':
+          if (b.period_visits !== a.period_visits) return b.period_visits - a.period_visits;
+          break;
+        case 'conversion':
+          if (b.conversion_rate_pct !== a.conversion_rate_pct) return b.conversion_rate_pct - a.conversion_rate_pct;
+          break;
+        case 'historic':
+          if (b.sold_quantity !== a.sold_quantity) return b.sold_quantity - a.sold_quantity;
+          break;
+        default:
+          if (b.period_revenue !== a.period_revenue) return b.period_revenue - a.period_revenue;
+          break;
+      }
       if (b.period_revenue !== a.period_revenue) return b.period_revenue - a.period_revenue;
       if (b.period_orders !== a.period_orders) return b.period_orders - a.period_orders;
       if (b.period_visits !== a.period_visits) return b.period_visits - a.period_visits;
@@ -210,9 +247,85 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     const q = perfSearch.trim().toLowerCase();
     if (!q) return base;
     return base.filter(
-      (item) => item.title.toLowerCase().includes(q) || item.id.toLowerCase().includes(q)
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        item.id.toLowerCase().includes(q) ||
+        (item.seller_sku || '').toLowerCase().includes(q)
     );
-  }, [report, perfSearch]);
+  }, [report, perfSearch, perfSort]);
+
+  const rankedTotals = useMemo(() => {
+    let visits = 0;
+    let orders = 0;
+    let units = 0;
+    let historic = 0;
+    let gross = 0;
+    let mpCosts = 0;
+    let netRev = 0;
+    let prodCost = 0;
+    let netProfit = 0;
+    for (const item of rankedItems) {
+      visits += item.period_visits || 0;
+      orders += item.period_orders || 0;
+      units += item.period_units || 0;
+      historic += item.sold_quantity || 0;
+      gross += item.period_revenue || 0;
+      mpCosts += itemMarketplaceCosts(item);
+      netRev += itemNetRevenue(item);
+      prodCost += item.period_product_cost || 0;
+      netProfit += itemNetProfit(item);
+    }
+    const convPct = visits > 0 && orders > 0 ? (orders * 100) / visits : 0;
+    const marginPct = gross > 0 ? (netProfit * 100) / gross : 0;
+    return { visits, orders, units, historic, gross, mpCosts, netRev, prodCost, netProfit, convPct, marginPct };
+  }, [rankedItems]);
+
+  const macroFinancials = useMemo(() => {
+    if (!report) return null;
+    const s = report.sales;
+    const gross = s.gross_revenue || 0;
+    const saleFees = s.total_sale_fees || 0;
+    const shipping = s.total_shipping_cost || 0;
+    const discounts = s.total_discounts || 0;
+    const mpCosts = s.total_marketplace_costs ?? saleFees + shipping + discounts;
+    const mpCostPct = s.marketplace_cost_pct ?? (gross > 0 ? (mpCosts * 100) / gross : 0);
+    const netRev = s.net_revenue ?? gross - mpCosts;
+    const netRevPct = s.net_revenue_pct ?? (gross > 0 ? (netRev * 100) / gross : 0);
+    const prodCost = s.total_product_cost || 0;
+    const fixedPeriod = s.fixed_costs_period || 0;
+    const netProfit = s.net_profit ?? netRev - prodCost - fixedPeriod;
+    const netMarginPct = s.net_margin_pct ?? (gross > 0 ? (netProfit * 100) / gross : 0);
+    const costedUnits = s.costed_units || 0;
+    const costCoveragePct = s.cost_coverage_pct ?? (s.units_sold > 0 ? (costedUnits * 100) / s.units_sold : 0);
+    const rpv = s.revenue_per_visit ?? (report.traffic.total_visits > 0 ? gross / report.traffic.total_visits : 0);
+    const totalStock =
+      report.catalog.total_stock_units ??
+      (report.items || []).reduce((acc, it) => acc + (it.available_quantity || 0), 0);
+    const inventoryValue =
+      report.catalog.inventory_retail_value ??
+      (report.items || []).reduce((acc, it) => acc + (it.price || 0) * (it.available_quantity || 0), 0);
+    return {
+      gross,
+      saleFees,
+      shipping,
+      discounts,
+      mpCosts,
+      mpCostPct,
+      netRev,
+      netRevPct,
+      prodCost,
+      fixedPeriod,
+      fixedMonthly: s.fixed_costs_monthly || 0,
+      netProfit,
+      netMarginPct,
+      costedUnits,
+      costCoveragePct,
+      rpv,
+      totalStock,
+      inventoryValue,
+      costedListings: report.catalog.costed_listings_count || 0,
+    };
+  }, [report]);
 
   const attentionItems = useMemo<HubListingMetric[]>(() => {
     if (!report) return [];
@@ -470,63 +583,201 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </div>
           </section>
 
-          {/* KPI Cards */}
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                <span>Faturamento ({report.period_days}d)</span>
-                <ShoppingBag className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          {/* Macro Financial Summary (Account Level) */}
+          {macroFinancials && (
+            <section className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                  <Wallet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  Visão Macro Financeira da Conta ({report.period_days} dias)
+                </h3>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  {report.sales.data_source === 'az3d_synced_orders' && (
+                    <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 font-semibold text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200">
+                      Fonte: pedidos sincronizados AZ3D
+                    </span>
+                  )}
+                  <span>
+                    Anúncios com custo AZ3D vinculado:{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      {macroFinancials.costedListings}/{report.catalog.analyzed_items}
+                    </strong>
+                  </span>
+                </div>
               </div>
-              <p className="mt-2 text-xl font-black text-slate-900 dark:text-white">
-                {currencyBRL(report.sales.gross_revenue, report.sales.currency_id)}
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                {report.sales.paid_orders} pedidos pagos · Ticket médio{' '}
-                {currencyBRL(report.sales.avg_ticket, report.sales.currency_id)}
-              </p>
-            </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                <span>Tráfego & Conversão</span>
-                <TrendingUp className="h-4 w-4 text-cyan-600 dark:text-laser-400" />
-              </div>
-              <p className="mt-2 text-xl font-black text-slate-900 dark:text-white">
-                {numberBR(report.traffic.total_visits)} visitas
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                Média {report.traffic.avg_daily_visits.toFixed(1)}/dia · Conversão{' '}
-                <strong>{report.sales.conversion_rate_pct.toFixed(2)}%</strong>
-              </p>
-            </div>
+              {/* Row 1: Financial Macro Cards */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Faturamento Bruto ({report.period_days}d)</span>
+                    <ShoppingBag className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
+                    {currencyBRL(macroFinancials.gross, report.sales.currency_id)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    {numberBR(report.sales.paid_orders)} pedidos pagos ·{' '}
+                    <strong>{numberBR(report.sales.units_sold)} unid.</strong> · Ticket médio{' '}
+                    {currencyBRL(report.sales.avg_ticket, report.sales.currency_id)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Valor com taxas do marketplace embutidas · Cancelados: {report.sales.canceled_orders}
+                  </p>
+                </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                <span>Perguntas & SLA</span>
-                <MessageCircleQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-              </div>
-              <p className="mt-2 text-xl font-black text-slate-900 dark:text-white">
-                {report.questions.unanswered_count} pendentes
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                Tempo médio resposta: {report.questions.avg_response_minutes.toFixed(0)} min
-              </p>
-            </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Taxas & Custos Marketplace</span>
+                    <Percent className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-amber-700 dark:text-amber-300">
+                    {currencyBRL(macroFinancials.mpCosts, report.sales.currency_id)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <strong>{macroFinancials.mpCostPct.toFixed(1)}%</strong> da receita bruta retida pelo canal
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Comissão {currencyBRL(macroFinancials.saleFees, report.sales.currency_id)} · Frete vend.{' '}
+                    {currencyBRL(macroFinancials.shipping, report.sales.currency_id)}
+                    {macroFinancials.discounts > 0
+                      ? ` · Desc. ${currencyBRL(macroFinancials.discounts, report.sales.currency_id)}`
+                      : ''}
+                  </p>
+                </div>
 
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                <span>Saúde do Catálogo</span>
-                <Package className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Repasse Líquido (ML)</span>
+                    <Coins className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-cyan-700 dark:text-laser-400">
+                    {currencyBRL(macroFinancials.netRev, report.sales.currency_id)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    <strong>{macroFinancials.netRevPct.toFixed(1)}%</strong> de repasse sobre o bruto
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Receita líquida após comissões, frete vendedor e descontos
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Lucro Líquido Estimado</span>
+                    <Wallet
+                      className={`h-4 w-4 ${
+                        macroFinancials.netProfit < 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <div className="mt-2 flex items-baseline gap-2">
+                    <p
+                      className={`text-xl font-black tabular-nums ${
+                        macroFinancials.netProfit < 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
+                      }`}
+                    >
+                      {currencyBRL(macroFinancials.netProfit, report.sales.currency_id)}
+                    </p>
+                    <span className="rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold tabular-nums text-slate-700 dark:bg-chumbo-800 dark:text-slate-200">
+                      {macroFinancials.netMarginPct.toFixed(1)}% margem
+                    </span>
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Custo prod. {currencyBRL(macroFinancials.prodCost, report.sales.currency_id)}
+                    {macroFinancials.fixedPeriod > 0
+                      ? ` · Fixos (${report.period_days}d) ${currencyBRL(macroFinancials.fixedPeriod, report.sales.currency_id)}`
+                      : ''}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    {report.sales.units_sold > 0 && macroFinancials.costCoveragePct < 100
+                      ? `Cobertura de custo: ${macroFinancials.costCoveragePct.toFixed(0)}% (${macroFinancials.costedUnits}/${report.sales.units_sold} unid.) — precifique no AZ3D para deduzir 100%`
+                      : macroFinancials.costedListings > 0
+                        ? `Custos calculados pela precificação 3D do AZ3D`
+                        : 'Sem custo 3D vinculado: exibindo repasse líquido pós-marketplace'}
+                  </p>
+                </div>
               </div>
-              <p className="mt-2 text-xl font-black text-slate-900 dark:text-white">
-                {report.catalog.active_items} ativos / {report.catalog.total_items}
-              </p>
-              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                Sem GTIN: {report.catalog.missing_gtin_count} · Poucas fotos: {report.catalog.low_picture_count} · Qualidade média:{' '}
-                {report.catalog.avg_quality_score.toFixed(0)}
-              </p>
-            </div>
-          </div>
+
+              {/* Row 2: Operational & Account Macro Cards */}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Tráfego & Conversão</span>
+                    <TrendingUp className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
+                    {numberBR(report.traffic.total_visits)} visitas
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Média {report.traffic.avg_daily_visits.toFixed(1)}/dia · Conversão{' '}
+                    <strong>{report.sales.conversion_rate_pct.toFixed(2)}%</strong>
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Receita por visita (RPV): {currencyBRL(macroFinancials.rpv, report.sales.currency_id)}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Histórico Macro da Conta</span>
+                    <History className="h-4 w-4 text-indigo-600 dark:text-indigo-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
+                    {numberBR(report.seller.historic_completed)} vendas
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Janela reputação ({report.seller.sales_period || '60d'}):{' '}
+                    <strong>{numberBR(report.seller.sales_completed)}</strong> concluídas
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Canceladas histórico: {numberBR(report.seller.historic_canceled)} · Avaliações positivas:{' '}
+                    {(report.seller.rating_positive * 100).toFixed(0)}%
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Catálogo & Valor em Estoque</span>
+                    <Package className="h-4 w-4 text-violet-600 dark:text-violet-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
+                    {report.catalog.active_items} ativos / {report.catalog.total_items}
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Estoque analisado: <strong>{numberBR(macroFinancials.totalStock)} un.</strong> (
+                    {currencyBRL(macroFinancials.inventoryValue, report.sales.currency_id)})
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Sem GTIN: {report.catalog.missing_gtin_count} · Poucas fotos: {report.catalog.low_picture_count} ·
+                    Qualidade: {report.catalog.avg_quality_score.toFixed(0)}
+                  </p>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
+                    <span>Perguntas & SLA</span>
+                    <MessageCircleQuestion className="h-4 w-4 text-amber-600 dark:text-amber-400" aria-hidden="true" />
+                  </div>
+                  <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
+                    {report.questions.unanswered_count} pendentes
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Tempo médio: {report.questions.avg_response_minutes.toFixed(0)} min · Mediana:{' '}
+                    {report.questions.median_response_minutes.toFixed(0)} min
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+                    Amostra recente: {report.questions.answered_sample} respondidas
+                  </p>
+                </div>
+              </div>
+            </section>
+          )}
 
           {/* Prioritized Improvement Recommendations */}
           {report.recommendations && report.recommendations.length > 0 && (
@@ -564,108 +815,309 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </section>
           )}
 
-          {/* Top Performers / All Analyzed Items Paginated Table */}
+          {/* Top Performers / All Analyzed Items Paginated Financial Table */}
           {((report.items && report.items.length > 0) ||
             (report.top_performers && report.top_performers.length > 0)) && (
             <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                    Desempenho dos Anúncios no Período ({rankedItems.length})
+                    Desempenho Financeiro por Anúncio no Período ({rankedItems.length})
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Ordenado por receita, pedidos, visitas no período e histórico de vendas.
+                    Vendidos, conversão, receita bruta (com taxas ML embutidas), taxas + frete do vendedor, repasse
+                    líquido, custo de produção e lucro líquido. Deslize horizontalmente para ver todas as colunas.
                   </p>
                 </div>
-                <div className="relative w-full sm:w-64">
-                  <Search
-                    className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
-                    aria-hidden="true"
-                  />
-                  <input
-                    type="search"
-                    value={perfSearch}
-                    onChange={(e) => {
-                      setPerfSearch(e.target.value);
-                      setPerfPage(1);
-                    }}
-                    placeholder="Filtrar por título ou MLB..."
-                    aria-label="Filtrar anúncios por título ou código"
-                    className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
-                  />
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="relative flex items-center">
+                    <ArrowUpDown
+                      className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <select
+                      value={perfSort}
+                      onChange={(e) => {
+                        setPerfSort(e.target.value as PerformanceSort);
+                        setPerfPage(1);
+                      }}
+                      aria-label="Ordenar anúncios por"
+                      className="rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                    >
+                      <option value="revenue">Ordenar: Receita bruta</option>
+                      <option value="profit">Ordenar: Lucro líquido</option>
+                      <option value="units">Ordenar: Mais vendidos</option>
+                      <option value="visits">Ordenar: Mais visitas</option>
+                      <option value="conversion">Ordenar: Maior conversão</option>
+                      <option value="historic">Ordenar: Histórico total</option>
+                    </select>
+                  </div>
+                  <div className="relative w-full sm:w-56">
+                    <Search
+                      className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <input
+                      type="search"
+                      value={perfSearch}
+                      onChange={(e) => {
+                        setPerfSearch(e.target.value);
+                        setPerfPage(1);
+                      }}
+                      placeholder="Filtrar por título, MLB ou SKU..."
+                      aria-label="Filtrar anúncios por título, código ou SKU"
+                      className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                    />
+                  </div>
                 </div>
               </div>
+
+              {report.sales.paid_orders === 0 && report.seller.sales_completed > 0 && (
+                <div className="mb-3 rounded-xl border border-amber-300/70 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                  A conta possui <strong>{report.seller.sales_completed} vendas</strong> registradas na janela de
+                  reputação, mas o Mercado Livre não retornou pedidos no período (confira os avisos no topo — se houver{' '}
+                  <code>HTTP 403 PolicyAgent</code>, habilite a permissão de <strong>Vendas e Envios</strong> no
+                  DevCenter e reconecte o OAuth).
+                </div>
+              )}
 
               <div
                 tabIndex={0}
                 role="region"
-                aria-label="Desempenho dos anúncios no período"
-                className="max-h-[540px] overflow-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
+                aria-label="Desempenho financeiro dos anúncios no período"
+                className="max-h-[560px] overflow-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
               >
-                <table className="min-w-full border-separate border-spacing-0 text-left text-xs">
-                  <caption className="sr-only">Anúncios ordenados por desempenho no período</caption>
-                  <thead className="sticky top-0 z-10 bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
+                <table className="min-w-[1060px] w-full border-separate border-spacing-0 text-left text-xs">
+                  <caption className="sr-only">
+                    Anúncios com vendas, conversão, receita bruta, taxas do marketplace, repasse líquido, custo de
+                    produção e lucro líquido no período
+                  </caption>
+                  <thead className="sticky top-0 z-20 bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
                     <tr>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                      <th
+                        scope="col"
+                        className="border-b border-slate-200 bg-slate-50 px-3 py-2.5 font-bold sm:sticky sm:left-0 sm:z-30 sm:border-r dark:border-chumbo-800 dark:bg-chumbo-950"
+                      >
                         Anúncio
                       </th>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
                         Preço
                       </th>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
                         Visitas
                       </th>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
-                        Pedidos
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                        Vendidos
                       </th>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
+                      <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
                         Conv.
                       </th>
-                      <th scope="col" className="border-b border-slate-200 px-3 py-2 font-bold dark:border-chumbo-800">
-                        Receita
+                      <th
+                        scope="col"
+                        title="Valor bruto vendido no período com as taxas do marketplace embutidas no preço"
+                        className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
+                      >
+                        Receita Bruta
+                      </th>
+                      <th
+                        scope="col"
+                        title="Comissão de venda (sale_fee) + frete pago pelo vendedor + descontos do vendedor"
+                        className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
+                      >
+                        Taxas + Frete ML
+                      </th>
+                      <th
+                        scope="col"
+                        title="Receita líquida após descontar comissão, frete do vendedor e descontos do marketplace"
+                        className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
+                      >
+                        Repasse Líq. ML
+                      </th>
+                      <th
+                        scope="col"
+                        title="Custo de produção 3D vinculado ao produto no catálogo AZ3D"
+                        className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
+                      >
+                        Custo Prod.
+                      </th>
+                      <th
+                        scope="col"
+                        title="Repasse líquido do marketplace menos o custo de produção cadastrado no AZ3D"
+                        className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
+                      >
+                        Lucro Líquido
                       </th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200 dark:divide-chumbo-800">
                     {pagedRankedItems.length === 0 ? (
                       <tr>
-                        <td colSpan={6} className="px-3 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                        <td colSpan={10} className="px-3 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
                           Nenhum anúncio encontrado para o filtro informado.
                         </td>
                       </tr>
                     ) : (
-                      pagedRankedItems.map((item) => (
-                        <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
-                          <td className="max-w-[260px] sm:max-w-sm px-3 py-2 font-semibold text-slate-900 dark:text-white">
-                            {item.permalink ? (
-                              <a
-                                href={item.permalink}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                title={item.title}
-                                className="flex w-full min-w-0 items-center gap-1 hover:text-cyan-700 hover:underline dark:hover:text-laser-400"
-                              >
-                                <span className="truncate">{item.title}</span>
-                                <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-                              </a>
-                            ) : (
-                              <div className="truncate" title={item.title}>
-                                {item.title}
+                      pagedRankedItems.map((item) => {
+                        const mpCosts = itemMarketplaceCosts(item);
+                        const netRev = itemNetRevenue(item);
+                        const netProfit = itemNetProfit(item);
+                        const mpPct = item.period_revenue > 0 ? (mpCosts * 100) / item.period_revenue : 0;
+                        const marginPct =
+                          item.profit_margin_pct ??
+                          (item.period_revenue > 0 ? (netProfit * 100) / item.period_revenue : 0);
+
+                        return (
+                          <tr key={item.id} className="group hover:bg-slate-50/80 dark:hover:bg-chumbo-800/40">
+                            <td className="max-w-[260px] sm:max-w-[300px] bg-white px-3 py-2 font-semibold text-slate-900 group-hover:bg-slate-50 sm:sticky sm:left-0 sm:z-10 sm:border-r sm:border-slate-200 dark:bg-chumbo-900 dark:text-white dark:group-hover:bg-chumbo-800 dark:sm:border-chumbo-800">
+                              {item.permalink ? (
+                                <a
+                                  href={item.permalink}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  title={item.title}
+                                  className="flex w-full min-w-0 items-center gap-1 hover:text-cyan-700 hover:underline dark:hover:text-laser-400"
+                                >
+                                  <span className="truncate">{item.title}</span>
+                                  <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                </a>
+                              ) : (
+                                <div className="truncate" title={item.title}>
+                                  {item.title}
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2 font-mono text-[10px] text-slate-400">
+                                <span>{item.id}</span>
+                                {item.seller_sku && <span className="truncate">· SKU {item.seller_sku}</span>}
                               </div>
-                            )}
-                            <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
-                          </td>
-                          <td className="whitespace-nowrap px-3 py-2">{currencyBRL(item.price, item.currency_id)}</td>
-                          <td className="whitespace-nowrap px-3 py-2">{numberBR(item.period_visits)}</td>
-                          <td className="whitespace-nowrap px-3 py-2">{item.period_orders}</td>
-                          <td className="whitespace-nowrap px-3 py-2">{item.conversion_rate_pct.toFixed(2)}%</td>
-                          <td className="whitespace-nowrap px-3 py-2 font-bold text-emerald-700 dark:text-emerald-400">
-                            {currencyBRL(item.period_revenue, item.currency_id)}
-                          </td>
-                        </tr>
-                      ))
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              {currencyBRL(item.price, item.currency_id)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              {numberBR(item.period_visits)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              <div className="font-bold text-slate-900 dark:text-white">
+                                {numberBR(item.period_units)} un.
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                {item.period_orders > 0 ? `${item.period_orders} ped.` : '0 ped.'}
+                                {item.sold_quantity > 0 ? ` · hist. ${numberBR(item.sold_quantity)}` : ''}
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums font-semibold">
+                              {item.conversion_rate_pct.toFixed(2)}%
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums font-bold text-slate-900 dark:text-white">
+                              {currencyBRL(item.period_revenue, item.currency_id)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              <div className="font-semibold text-amber-700 dark:text-amber-300">
+                                {mpCosts > 0 ? `-${currencyBRL(mpCosts, item.currency_id)}` : currencyBRL(0, item.currency_id)}
+                              </div>
+                              {mpCosts > 0 && (
+                                <div
+                                  className="text-[10px] text-slate-400"
+                                  title={`Comissão: ${currencyBRL(item.period_sale_fees || 0, item.currency_id)} | Frete vendedor: ${currencyBRL(item.period_shipping_cost || 0, item.currency_id)} | Descontos: ${currencyBRL(item.period_discounts || 0, item.currency_id)}`}
+                                >
+                                  {mpPct.toFixed(1)}%
+                                  {(item.period_shipping_cost || 0) > 0
+                                    ? ` · fr. ${currencyBRL(item.period_shipping_cost || 0, item.currency_id)}`
+                                    : ''}
+                                </div>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums font-bold text-cyan-700 dark:text-laser-400">
+                              {currencyBRL(netRev, item.currency_id)}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              {item.has_product_cost ? (
+                                <>
+                                  <div className="font-semibold text-slate-700 dark:text-slate-200">
+                                    {currencyBRL(item.period_product_cost || 0, item.currency_id)}
+                                  </div>
+                                  <div className="text-[10px] text-slate-400">
+                                    {currencyBRL(item.unit_cost || 0, item.currency_id)}/un.
+                                  </div>
+                                </>
+                              ) : (
+                                <span
+                                  className="text-slate-400"
+                                  title="Vincule e salve a precificação 3D deste produto no catálogo AZ3D para descontar o custo de produção"
+                                >
+                                  —
+                                </span>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
+                              <div
+                                className={`font-extrabold ${
+                                  netProfit < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : netProfit > 0
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : 'text-slate-500 dark:text-slate-400'
+                                }`}
+                              >
+                                {currencyBRL(netProfit, item.currency_id)}
+                              </div>
+                              {item.period_revenue > 0 && (
+                                <div className="text-[10px] text-slate-400">
+                                  {marginPct.toFixed(1)}%
+                                  {!item.has_product_cost ? ' · s/ custo' : ''}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
+                  {rankedItems.length > 0 && (
+                    <tfoot className="sticky bottom-0 z-10 bg-slate-100 text-[11px] font-extrabold text-slate-900 dark:bg-chumbo-950 dark:text-white">
+                      <tr>
+                        <td className="border-t border-slate-300 bg-slate-100 px-3 py-2.5 sm:sticky sm:left-0 sm:z-20 sm:border-r dark:border-chumbo-700 dark:bg-chumbo-950">
+                          Total filtrado ({rankedItems.length} anúncios)
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right text-slate-400 dark:border-chumbo-700">
+                          —
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                          {numberBR(rankedTotals.visits)}
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                          {numberBR(rankedTotals.units)} un.
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                          {rankedTotals.convPct.toFixed(2)}%
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                          {currencyBRL(rankedTotals.gross, report.sales.currency_id)}
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums text-amber-700 dark:border-chumbo-700 dark:text-amber-300">
+                          {rankedTotals.mpCosts > 0
+                            ? `-${currencyBRL(rankedTotals.mpCosts, report.sales.currency_id)}`
+                            : currencyBRL(0, report.sales.currency_id)}
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums text-cyan-700 dark:border-chumbo-700 dark:text-laser-400">
+                          {currencyBRL(rankedTotals.netRev, report.sales.currency_id)}
+                        </td>
+                        <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                          {currencyBRL(rankedTotals.prodCost, report.sales.currency_id)}
+                        </td>
+                        <td
+                          className={`border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700 ${
+                            rankedTotals.netProfit < 0
+                              ? 'text-rose-600 dark:text-rose-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {currencyBRL(rankedTotals.netProfit, report.sales.currency_id)}
+                          {rankedTotals.gross > 0 ? ` (${rankedTotals.marginPct.toFixed(1)}%)` : ''}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
 

@@ -22,6 +22,12 @@ type APIResponse struct {
 
 // doJSON performs an authenticated Mercado Livre REST API call with automatic retry on 401 refresh.
 func (p *Provider) doJSON(ctx context.Context, accountKey, method, path string, body any) (*APIResponse, error) {
+	return p.doJSONWithHeaders(ctx, accountKey, method, path, body, nil)
+}
+
+// doJSONWithHeaders performs an authenticated Mercado Livre REST API call with optional custom headers
+// (such as x-format-new: true for shipments costs) and automatic retry on 401 refresh.
+func (p *Provider) doJSONWithHeaders(ctx context.Context, accountKey, method, path string, body any, headers map[string]string) (*APIResponse, error) {
 	var bodyBytes []byte
 	if body != nil {
 		var err error
@@ -47,8 +53,12 @@ func (p *Provider) doJSON(ctx context.Context, accountKey, method, path string, 
 		}
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", "AZ3D/1.0 (https://az3dstudio.com.br)")
 		if bodyBytes != nil {
 			req.Header.Set("Content-Type", "application/json")
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
 		}
 
 		resp, err := p.httpClient.Do(req)

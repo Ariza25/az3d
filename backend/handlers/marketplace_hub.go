@@ -472,6 +472,7 @@ func (h *MarketplaceHubHandler) MLMetricsOverview(c *gin.Context) {
 		writeHubError(c, err)
 		return
 	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
 	c.JSON(http.StatusOK, metrics)
 }
 
@@ -489,6 +490,7 @@ func (h *MarketplaceHubHandler) MLMetricsReportPDF(c *gin.Context) {
 		writeHubError(c, err)
 		return
 	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
 	writeHubMetricsPDF(c, metrics)
 }
 
@@ -617,6 +619,7 @@ func (h *MarketplaceHubHandler) ShopeeMetricsOverview(c *gin.Context) {
 		writeHubError(c, err)
 		return
 	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
 	c.JSON(http.StatusOK, metrics)
 }
 
@@ -634,6 +637,7 @@ func (h *MarketplaceHubHandler) ShopeeMetricsReportPDF(c *gin.Context) {
 		writeHubError(c, err)
 		return
 	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
 	writeHubMetricsPDF(c, metrics)
 }
 

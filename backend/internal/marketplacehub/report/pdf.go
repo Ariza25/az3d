@@ -321,6 +321,93 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 	}
 
 	pdf.SetY(y + cardH)
+
+	// Second compact financial strip: Marketplace Costs, Net Revenue, Production/Fixed Costs, Net Profit
+	y2 := pdf.GetY() + 3.0
+	cardH2 := 21.5
+	totalMpCosts := r.Sales.TotalMarketplaceCosts
+	if totalMpCosts == 0 && (r.Sales.TotalSaleFees > 0 || r.Sales.TotalShippingCost > 0 || r.Sales.TotalDiscounts > 0) {
+		totalMpCosts = r.Sales.TotalSaleFees + r.Sales.TotalShippingCost + r.Sales.TotalDiscounts
+	}
+	netRev := r.Sales.NetRevenue
+	if netRev == 0 && r.Sales.GrossRevenue > 0 && totalMpCosts > 0 {
+		netRev = r.Sales.GrossRevenue - totalMpCosts
+	}
+	netProfit := r.Sales.NetProfit
+	if netProfit == 0 && netRev > 0 && r.Sales.TotalProductCost == 0 && r.Sales.FixedCostsPeriod == 0 {
+		netProfit = netRev
+	}
+	profitAccent := colGreen
+	if netProfit < 0 {
+		profitAccent = colRed
+	}
+	mpCostSub := fmt.Sprintf("Comissão: %s | Frete: %s", formatBRLShort(r.Sales.TotalSaleFees), formatBRLShort(r.Sales.TotalShippingCost))
+	if r.Sales.TotalDiscounts > 0 {
+		mpCostSub = fmt.Sprintf("Com.: %s | Fr.: %s | Desc.: %s", formatBRLShort(r.Sales.TotalSaleFees), formatBRLShort(r.Sales.TotalShippingCost), formatBRLShort(r.Sales.TotalDiscounts))
+	}
+	costSub := fmt.Sprintf("Cobertura: %.0f%% (%d/%d un.)", r.Sales.CostCoveragePct, r.Sales.CostedUnits, r.Sales.UnitsSold)
+	if r.Sales.FixedCostsPeriod > 0 {
+		costSub = fmt.Sprintf("Fixos (%dd): %s | Cob.: %.0f%%", maxInt(r.PeriodDays, 30), formatBRLShort(r.Sales.FixedCostsPeriod), r.Sales.CostCoveragePct)
+	}
+
+	finCards := []struct {
+		label  string
+		value  string
+		sub    string
+		accent rgb
+	}{
+		{
+			label:  "TAXAS + FRETE MARKETPLACE",
+			value:  formatBRL(totalMpCosts),
+			sub:    mpCostSub,
+			accent: colAmber,
+		},
+		{
+			label:  "REPASSE LÍQUIDO (ML)",
+			value:  formatBRL(netRev),
+			sub:    fmt.Sprintf("%.1f%% do bruto | RPV: %s", r.Sales.NetRevenuePct, formatBRLShort(r.Sales.RevenuePerVisit)),
+			accent: colBlue,
+		},
+		{
+			label:  "CUSTO PRODUÇÃO (AZ3D)",
+			value:  formatBRL(r.Sales.TotalProductCost),
+			sub:    costSub,
+			accent: colMuted,
+		},
+		{
+			label:  "LUCRO LÍQUIDO ESTIMADO",
+			value:  formatBRL(netProfit),
+			sub:    fmt.Sprintf("Margem líquida: %.1f%% | Estoque: %s", r.Sales.NetMarginPct, formatBRLShort(r.Catalog.InventoryRetailValue)),
+			accent: profitAccent,
+		},
+	}
+
+	for i, c := range finCards {
+		cx := 14.0 + float64(i)*(cardW+gap)
+		setFill(pdf, colCardBg)
+		setDraw(pdf, colBorder)
+		pdf.RoundedRect(cx, y2, cardW, cardH2, 1.8, "1234", "FD")
+
+		setFill(pdf, c.accent)
+		pdf.Rect(cx+0.4, y2+0.4, cardW-0.8, 1.4, "F")
+
+		pdf.SetXY(cx+2.5, y2+3.0)
+		pdf.SetFont("Helvetica", "B", 6.6)
+		setText(pdf, colMuted)
+		pdf.CellFormat(cardW-5, 3.6, tr(c.label), "", 1, "L", false, 0, "")
+
+		pdf.SetXY(cx+2.5, y2+7.4)
+		pdf.SetFont("Helvetica", "B", 11)
+		setText(pdf, colText)
+		pdf.CellFormat(cardW-5, 5.5, tr(c.value), "", 1, "L", false, 0, "")
+
+		pdf.SetXY(cx+2.5, y2+14.0)
+		pdf.SetFont("Helvetica", "", 6.7)
+		setText(pdf, colMuted)
+		pdf.CellFormat(cardW-5, 4, tr(truncateStr(c.sub, 34)), "", 1, "L", false, 0, "")
+	}
+
+	pdf.SetY(y2 + cardH2)
 }
 
 func drawReputationSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsReport) {
@@ -727,9 +814,9 @@ func drawCatalogAndQuestionsRow(pdf *fpdf.Fpdf, tr func(string) string, r domain
 }
 
 func drawTopItemsTable(pdf *fpdf.Fpdf, tr func(string) string, items []domain.ListingMetric) {
-	widths := []float64{24, 62, 19, 15, 14, 15, 14, 19}
-	headers := []string{"Item ID", "Título", "Preço", "Visitas", "Ped.", "Conv.", "Est.", "Qualidade"}
-	aligns := []string{"L", "L", "R", "R", "R", "R", "R", "R"}
+	widths := []float64{48, 16, 12, 12, 13, 21, 20, 20, 20}
+	headers := []string{"Anúncio", "Preço", "Vis.", "Vend.", "Conv.", "Rec. Bruta", "Taxas ML", "Repasse", "Lucro Líq."}
+	aligns := []string{"L", "R", "R", "R", "R", "R", "R", "R", "R"}
 
 	drawTableHeader(pdf, tr, headers, widths, aligns)
 
@@ -741,19 +828,28 @@ func drawTopItemsTable(pdf *fpdf.Fpdf, tr func(string) string, items []domain.Li
 			pdf.AddPage()
 			drawTableHeader(pdf, tr, headers, widths, aligns)
 		}
-		qual := "-"
-		if it.QualityScore != nil {
-			qual = fmt.Sprintf("%.0f/100", *it.QualityScore)
+		mpCosts := it.PeriodMarketplaceCosts
+		if mpCosts == 0 {
+			mpCosts = it.PeriodSaleFees + it.PeriodShippingCost + it.PeriodDiscounts
+		}
+		netRev := it.PeriodNetRevenue
+		if netRev == 0 && it.PeriodRevenue > 0 {
+			netRev = it.PeriodRevenue - mpCosts
+		}
+		netProfit := it.PeriodNetProfit
+		if netProfit == 0 && netRev > 0 && it.PeriodProductCost == 0 {
+			netProfit = netRev
 		}
 		row := []string{
-			it.ID,
-			truncateStr(it.Title, 38),
+			truncateStr(it.Title, 30),
 			formatBRLShort(it.Price),
 			formatInt(it.PeriodVisits),
-			formatInt(it.PeriodOrders),
+			formatInt(it.PeriodUnits),
 			fmt.Sprintf("%.1f%%", it.ConversionRatePct),
-			formatInt(it.AvailableQuantity),
-			qual,
+			formatBRLShort(it.PeriodRevenue),
+			formatBRLShort(mpCosts),
+			formatBRLShort(netRev),
+			formatBRLShort(netProfit),
 		}
 		drawTableRow(pdf, tr, row, widths, aligns, i%2 == 1)
 	}

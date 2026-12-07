@@ -194,10 +194,26 @@ export interface HubSalesMetrics {
   units_sold: number;
   gross_revenue: number;
   total_sale_fees: number;
+  total_shipping_cost?: number;
+  total_discounts?: number;
+  total_marketplace_costs?: number;
   fee_share_pct: number;
+  marketplace_cost_pct?: number;
+  net_revenue?: number;
+  net_revenue_pct?: number;
+  total_product_cost?: number;
+  fixed_costs_monthly?: number;
+  fixed_costs_period?: number;
+  contribution_profit?: number;
+  net_profit?: number;
+  net_margin_pct?: number;
+  costed_units?: number;
+  cost_coverage_pct?: number;
   avg_ticket: number;
+  revenue_per_visit?: number;
   currency_id: string;
   conversion_rate_pct: number;
+  data_source?: string;
 }
 
 export interface HubQuestionsMetrics {
@@ -234,11 +250,16 @@ export interface HubCatalogSummary {
   quality_basic_count: number;
   quality_satisfactory_count: number;
   quality_professional_count: number;
+  total_stock_units?: number;
+  inventory_retail_value?: number;
+  costed_listings_count?: number;
+  historic_units_sold?: number;
 }
 
 export interface HubListingMetric {
   id: string;
   user_product_id?: string;
+  seller_sku?: string;
   title: string;
   status: string;
   category_id?: string;
@@ -261,6 +282,16 @@ export interface HubListingMetric {
   period_orders: number;
   period_units: number;
   period_revenue: number;
+  period_sale_fees?: number;
+  period_shipping_cost?: number;
+  period_discounts?: number;
+  period_marketplace_costs?: number;
+  period_net_revenue?: number;
+  unit_cost?: number;
+  has_product_cost?: boolean;
+  period_product_cost?: number;
+  period_net_profit?: number;
+  profit_margin_pct?: number;
   conversion_rate_pct: number;
   quality_score?: number;
   quality_level?: string;
