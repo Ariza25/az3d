@@ -234,10 +234,11 @@ func applyAZ3DFinancialEnrichment(
 	s.TotalMarketplaceCosts = roundHubMoney(s.TotalSaleFees + s.TotalShippingCost + s.TotalDiscounts)
 	s.NetRevenue = roundHubMoney(s.GrossRevenue - s.TotalMarketplaceCosts)
 	s.TotalProductCost = roundHubMoney(totalProductCost)
+	s.TotalAdsCost = roundHubMoney(s.TotalAdsCost)
 	s.FixedCostsMonthly = roundHubMoney(fixedMonthly)
 	s.FixedCostsPeriod = roundHubMoney(fixedMonthly * float64(periodDays) / 30.0)
 	s.ContributionProfit = roundHubMoney(s.NetRevenue - s.TotalProductCost)
-	s.NetProfit = roundHubMoney(s.NetRevenue - s.TotalProductCost - s.FixedCostsPeriod)
+	s.NetProfit = roundHubMoney(s.NetRevenue - s.TotalProductCost - s.TotalAdsCost - s.FixedCostsPeriod)
 	s.CostedUnits = costedUnits
 	if s.UnitsSold > 0 {
 		s.CostCoveragePct = roundHubMoney(float64(costedUnits) * 100.0 / float64(s.UnitsSold))
@@ -252,11 +253,15 @@ func applyAZ3DFinancialEnrichment(
 		s.MarketplaceCostPct = roundHubMoney(s.TotalMarketplaceCosts * 100.0 / s.GrossRevenue)
 		s.NetRevenuePct = roundHubMoney(s.NetRevenue * 100.0 / s.GrossRevenue)
 		s.NetMarginPct = roundHubMoney(s.NetProfit * 100.0 / s.GrossRevenue)
+		if s.TotalAdsCost > 0 {
+			s.TACOS = roundHubMoney(s.TotalAdsCost * 100.0 / s.GrossRevenue)
+		}
 	} else {
 		s.FeeSharePct = 0
 		s.MarketplaceCostPct = 0
 		s.NetRevenuePct = 0
 		s.NetMarginPct = 0
+		s.TACOS = 0
 	}
 	if report.Traffic.TotalVisits > 0 {
 		if s.PaidOrders > 0 {

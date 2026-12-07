@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -12,19 +12,28 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Flame,
   History,
+  Megaphone,
   MessageCircleQuestion,
   Package,
   Percent,
   RefreshCw,
   Search,
+  ShieldAlert,
   ShoppingBag,
   Sparkles,
+  Star,
   TrendingUp,
   Wallet,
 } from 'lucide-react';
 import { HubImprovementRecommendation, HubListingMetric, HubStoreMetricsReport } from '../../../../types';
 import { api } from '../../../../services/api';
+import { DailyVisitsChartCard } from './marketplace-reports/DailyVisitsChartCard';
+import { BillingSummarySection } from './marketplace-reports/BillingSummarySection';
+import { AdsAndPromotionsSection } from './marketplace-reports/AdsAndPromotionsSection';
+import { MarketIntelligenceSection } from './marketplace-reports/MarketIntelligenceSection';
+import { PostSaleAndReviewsSection } from './marketplace-reports/PostSaleAndReviewsSection';
 
 interface MarketplaceReportsPanelProps {
   tenantId?: number;
@@ -58,7 +67,8 @@ const PRIORITY_STYLES: Record<string, { label: string; cls: string }> = {
 const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 type AttentionFilter = 'all' | 'stock' | 'photos' | 'gtin' | 'exposure';
-type PerformanceSort = 'revenue' | 'profit' | 'units' | 'visits' | 'conversion' | 'historic';
+type PerformanceSort = 'revenue' | 'profit' | 'units' | 'visits' | 'conversion' | 'historic' | 'rating';
+type ReportTabId = 'overview' | 'listings' | 'ads_promos' | 'market' | 'post_sale' | 'action_plan';
 
 const itemMarketplaceCosts = (item: HubListingMetric) =>
   item.period_marketplace_costs ??
@@ -198,6 +208,8 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   const [report, setReport] = useState<HubStoreMetricsReport | null>(null);
   const [busy, setBusy] = useState<'overview' | 'download_pdf' | 'preview_pdf' | null>(null);
+  const [activeTab, setActiveTab] = useState<ReportTabId>('overview');
+  const tabRefs = useRef<Partial<Record<ReportTabId, HTMLButtonElement | null>>>({});
 
   // Pagination & filtering state for both listing tables
   const [perfSearch, setPerfSearch] = useState('');
@@ -213,6 +225,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   useEffect(() => {
     setPerfPage(1);
     setAttnPage(1);
+    setActiveTab('overview');
   }, [report]);
 
   const rankedItems = useMemo<HubListingMetric[]>(() => {
@@ -234,6 +247,11 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
           break;
         case 'historic':
           if (b.sold_quantity !== a.sold_quantity) return b.sold_quantity - a.sold_quantity;
+          break;
+        case 'rating':
+          if ((b.review_average || 0) !== (a.review_average || 0))
+            return (b.review_average || 0) - (a.review_average || 0);
+          if ((b.review_count || 0) !== (a.review_count || 0)) return (b.review_count || 0) - (a.review_count || 0);
           break;
         default:
           if (b.period_revenue !== a.period_revenue) return b.period_revenue - a.period_revenue;
@@ -292,8 +310,10 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     const netRev = s.net_revenue ?? gross - mpCosts;
     const netRevPct = s.net_revenue_pct ?? (gross > 0 ? (netRev * 100) / gross : 0);
     const prodCost = s.total_product_cost || 0;
+    const adsCost = s.total_ads_cost || 0;
+    const tacosPct = s.tacos_pct ?? (gross > 0 && adsCost > 0 ? (adsCost * 100) / gross : 0);
     const fixedPeriod = s.fixed_costs_period || 0;
-    const netProfit = s.net_profit ?? netRev - prodCost - fixedPeriod;
+    const netProfit = s.net_profit ?? netRev - prodCost - adsCost - fixedPeriod;
     const netMarginPct = s.net_margin_pct ?? (gross > 0 ? (netProfit * 100) / gross : 0);
     const costedUnits = s.costed_units || 0;
     const costCoveragePct = s.cost_coverage_pct ?? (s.units_sold > 0 ? (costedUnits * 100) / s.units_sold : 0);
@@ -314,6 +334,8 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       netRev,
       netRevPct,
       prodCost,
+      adsCost,
+      tacosPct,
       fixedPeriod,
       fixedMonthly: s.fixed_costs_monthly || 0,
       netProfit,
@@ -372,6 +394,88 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     const start = (attnPage - 1) * attnPageSize;
     return attentionItems.slice(start, start + attnPageSize);
   }, [attentionItems, attnPage, attnPageSize]);
+
+  const reportTabs = useMemo(() => {
+    if (!report) return [];
+    const postSaleAlerts =
+      (report.questions.unanswered_count || 0) +
+      (report.post_sale?.open_claims_count || 0) +
+      (report.post_sale?.unread_messages_count || 0);
+    const adsPromosCount =
+      (report.advertising?.active_campaigns || 0) +
+      (report.promotions?.active_count || 0) +
+      (report.promotions?.discounted_items_count || 0);
+    const marketCount =
+      (report.market_intel?.trends?.length || 0) + (report.market_intel?.best_sellers?.length || 0);
+    const actionCount = (report.recommendations?.length || 0) + attentionItems.length;
+
+    return [
+      {
+        id: 'overview' as ReportTabId,
+        label: 'Visão Geral & DRE',
+        icon: Wallet,
+        badge: report.billing_summary?.periods?.length ? `${report.billing_summary.periods.length}m` : undefined,
+        alert: false,
+      },
+      {
+        id: 'listings' as ReportTabId,
+        label: 'Desempenho por Anúncio',
+        icon: BarChart3,
+        badge: rankedItems.length > 0 ? String(rankedItems.length) : undefined,
+        alert: false,
+      },
+      {
+        id: 'ads_promos' as ReportTabId,
+        label: 'Ads & Promoções',
+        icon: Megaphone,
+        badge: adsPromosCount > 0 ? String(adsPromosCount) : undefined,
+        alert: false,
+      },
+      {
+        id: 'market' as ReportTabId,
+        label: 'Mercado & Tendências',
+        icon: Flame,
+        badge: marketCount > 0 ? String(marketCount) : undefined,
+        alert: false,
+      },
+      {
+        id: 'post_sale' as ReportTabId,
+        label: 'Atendimento & Pós-Venda',
+        icon: ShieldAlert,
+        badge: postSaleAlerts > 0 ? String(postSaleAlerts) : report.post_sale?.total_reviews_count ? `★ ${report.post_sale.avg_store_rating.toFixed(1)}` : undefined,
+        alert: postSaleAlerts > 0,
+      },
+      {
+        id: 'action_plan' as ReportTabId,
+        label: 'Atenção & Plano de Ação',
+        icon: Sparkles,
+        badge: actionCount > 0 ? String(actionCount) : undefined,
+        alert: false,
+      },
+    ];
+  }, [report, rankedItems.length, attentionItems.length]);
+
+  const selectTab = (id: ReportTabId, focusTab = false) => {
+    setActiveTab(id);
+    const el = tabRefs.current[id];
+    if (el) {
+      el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (focusTab) el.focus();
+    }
+  };
+
+  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if (reportTabs.length === 0) return;
+    let nextIdx: number | null = null;
+    if (e.key === 'ArrowRight') nextIdx = (currentIndex + 1) % reportTabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIndex - 1 + reportTabs.length) % reportTabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = reportTabs.length - 1;
+    if (nextIdx !== null) {
+      e.preventDefault();
+      selectTab(reportTabs[nextIdx].id, true);
+    }
+  };
 
   const handleLoadOverview = async () => {
     if (!tenantId) return;
@@ -583,9 +687,62 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </div>
           </section>
 
-          {/* Macro Financial Summary (Account Level) */}
-          {macroFinancials && (
-            <section className="space-y-3">
+          {/* Accessible Single-Row Section Tab Navigation */}
+          <div className="rounded-2xl border border-slate-200 bg-white px-2 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+            <div
+              role="tablist"
+              aria-label="Seções do diagnóstico da loja"
+              className="flex flex-nowrap items-center gap-1 overflow-x-auto [scroll-snap-type:inline_proximity]"
+            >
+              {reportTabs.map((tab, idx) => {
+                const Icon = tab.icon;
+                const isSelected = activeTab === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    ref={(el) => {
+                      tabRefs.current[tab.id] = el;
+                    }}
+                    id={`${uid}-tab-${tab.id}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    tabIndex={isSelected ? 0 : -1}
+                    onClick={() => selectTab(tab.id)}
+                    onKeyDown={(e) => handleTabKeyDown(e, idx)}
+                    className={`relative flex flex-none [scroll-snap-align:start] items-center gap-2 whitespace-nowrap px-3.5 py-3 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 after:content-[''] after:absolute after:inset-x-2 after:bottom-0 after:border-b-[3px] after:rounded-t-full ${
+                      isSelected
+                        ? 'text-cyan-700 after:border-cyan-600 dark:text-laser-400 dark:after:border-laser-400'
+                        : 'text-slate-600 hover:text-slate-900 after:border-transparent dark:text-slate-400 dark:hover:text-white'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>{tab.label}</span>
+                    {tab.badge && (
+                      <span
+                        className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold tabular-nums ${
+                          tab.alert
+                            ? 'bg-rose-600 text-white'
+                            : isSelected
+                              ? 'bg-cyan-100 text-cyan-800 dark:bg-laser-400/20 dark:text-laser-300'
+                              : 'bg-slate-100 text-slate-600 dark:bg-chumbo-800 dark:text-slate-300'
+                        }`}
+                      >
+                        {tab.badge}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* TAB 1: VISÃO GERAL & DRE */}
+          {activeTab === 'overview' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-overview`} className="space-y-6">
+              {/* Macro Financial Summary (Account Level) */}
+              {macroFinancials && (
+                <section className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                   <Wallet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
@@ -695,6 +852,9 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                   </div>
                   <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                     Custo prod. {currencyBRL(macroFinancials.prodCost, report.sales.currency_id)}
+                    {macroFinancials.adsCost > 0
+                      ? ` · Ads ${currencyBRL(macroFinancials.adsCost, report.sales.currency_id)} (TACOS ${macroFinancials.tacosPct.toFixed(1)}%)`
+                      : ''}
                     {macroFinancials.fixedPeriod > 0
                       ? ` · Fixos (${report.period_days}d) ${currencyBRL(macroFinancials.fixedPeriod, report.sales.currency_id)}`
                       : ''}
@@ -784,46 +944,21 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </section>
           )}
 
-          {/* Prioritized Improvement Recommendations */}
-          {report.recommendations && report.recommendations.length > 0 && (
-            <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
-              <div className="flex items-center gap-2">
-                <Sparkles className="h-5 w-5 text-cyan-600 dark:text-laser-400" />
-                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
-                  Plano de Melhorias Priorizado ({report.recommendations.length})
-                </h3>
-              </div>
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                {report.recommendations.map((rec: HubImprovementRecommendation, idx: number) => {
-                  const style = PRIORITY_STYLES[rec.priority] || PRIORITY_STYLES.media;
-                  return (
-                    <article key={idx} className={`rounded-xl border p-4 text-xs ${style.cls}`}>
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="rounded-full bg-black/10 px-2 py-0.5 text-[10px] font-black dark:bg-white/10">
-                          {style.label} · {rec.category}
-                        </span>
-                      </div>
-                      <h4 className="mt-2 text-xs font-extrabold">{rec.title}</h4>
-                      <p className="mt-1 opacity-90">{rec.evidence}</p>
-                      <p className="mt-1 font-semibold opacity-90">Impacto: {rec.impact}</p>
-                      {rec.action_steps && rec.action_steps.length > 0 && (
-                        <ul className="mt-2 list-disc space-y-0.5 pl-4 opacity-90">
-                          {rec.action_steps.map((step, sIdx) => (
-                            <li key={sIdx}>{step}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </article>
-                  );
-                })}
-              </div>
-            </section>
+              {/* Daily Visits Interactive Bar Chart */}
+              <DailyVisitsChartCard traffic={report.traffic} periodDays={report.period_days} />
+
+              {/* Official Monthly Billing Statement (DRE) */}
+              <BillingSummarySection billing={report.billing_summary} currency={report.sales.currency_id} />
+            </div>
           )}
 
-          {/* Top Performers / All Analyzed Items Paginated Financial Table */}
-          {((report.items && report.items.length > 0) ||
-            (report.top_performers && report.top_performers.length > 0)) && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+          {/* TAB 2: DESEMPENHO POR ANÚNCIO */}
+          {activeTab === 'listings' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-listings`} className="space-y-6">
+              {/* Top Performers / All Analyzed Items Paginated Financial Table */}
+              {((report.items && report.items.length > 0) ||
+                (report.top_performers && report.top_performers.length > 0)) ? (
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
               <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div>
                   <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
@@ -855,6 +990,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       <option value="visits">Ordenar: Mais visitas</option>
                       <option value="conversion">Ordenar: Maior conversão</option>
                       <option value="historic">Ordenar: Histórico total</option>
+                      <option value="rating">Ordenar: Melhor avaliação (★)</option>
                     </select>
                   </div>
                   <div className="relative w-full sm:w-56">
@@ -990,13 +1126,54 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                   {item.title}
                                 </div>
                               )}
-                              <div className="flex items-center gap-2 font-mono text-[10px] text-slate-400">
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
                                 <span>{item.id}</span>
                                 {item.seller_sku && <span className="truncate">· SKU {item.seller_sku}</span>}
+                                {(item.review_count || 0) > 0 && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 rounded bg-amber-100/80 px-1 py-0.2 font-sans font-bold text-amber-800 dark:bg-amber-500/20 dark:text-amber-300"
+                                    title={`Nota média ${(item.review_average || 0).toFixed(2)} em ${item.review_count} avaliações`}
+                                  >
+                                    <Star className="h-2.5 w-2.5 fill-amber-400 text-amber-500" aria-hidden="true" />
+                                    {(item.review_average || 0).toFixed(1)} ({item.review_count})
+                                  </span>
+                                )}
+                                {(item.promo_discount_pct || 0) > 0 && (
+                                  <span className="rounded bg-emerald-100 px-1 py-0.2 font-sans font-bold text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                                    -{item.promo_discount_pct?.toFixed(0)}% OFF
+                                  </span>
+                                )}
+                                {(item.ad_spend || 0) > 0 && (
+                                  <span
+                                    className="rounded bg-violet-100 px-1 py-0.2 font-sans font-bold text-violet-800 dark:bg-violet-500/20 dark:text-violet-300"
+                                    title={`Product Ads: Gasto ${currencyBRL(item.ad_spend || 0, item.currency_id)} | Receita ${currencyBRL(item.ad_revenue || 0, item.currency_id)} | ACOS ${(item.ad_acos || 0).toFixed(1)}%`}
+                                  >
+                                    Ads {currencyBRL(item.ad_spend || 0, item.currency_id)}
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
-                              {currencyBRL(item.price, item.currency_id)}
+                              {(item.promo_discount_pct || 0) > 0 ? (
+                                <div>
+                                  <div className="text-[10px] text-slate-400 line-through">
+                                    {currencyBRL(item.regular_price || item.price, item.currency_id)}
+                                  </div>
+                                  <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                                    {currencyBRL(item.promo_price || item.price, item.currency_id)}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div>{currencyBRL(item.price, item.currency_id)}</div>
+                              )}
+                              {(item.estimated_unit_fee || 0) > 0 && (
+                                <div
+                                  className="text-[10px] text-slate-400"
+                                  title={`Tarifa oficial ML estimada: ${currencyBRL(item.estimated_unit_fee || 0, item.currency_id)} (${(item.estimated_fee_pct || 0).toFixed(1)}%) → Líq. unitário: ${currencyBRL(item.estimated_unit_net || 0, item.currency_id)}`}
+                                >
+                                  Tar. est. {currencyBRL(item.estimated_unit_fee || 0, item.currency_id)}
+                                </div>
+                              )}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
                               {numberBR(item.period_visits)}
@@ -1138,12 +1315,90 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                 }}
               />
             </section>
+              ) : (
+                <div className="rounded-2xl border border-dashed border-slate-300 bg-white/70 p-8 text-center text-xs text-slate-500 dark:border-chumbo-800 dark:bg-chumbo-900/30 dark:text-slate-400">
+                  Nenhum anúncio analisado encontrado neste relatório.
+                </div>
+              )}
+            </div>
           )}
 
-          {/* Needs Attention Paginated Table */}
-          {((report.needs_attention && report.needs_attention.length > 0) ||
-            (report.items && report.items.some((it) => (it.attention_reasons || []).length > 0))) && (
-            <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+          {/* TAB 3: PUBLICIDADE (ADS) & PROMOÇÕES */}
+          {activeTab === 'ads_promos' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-ads_promos`}>
+              <AdsAndPromotionsSection
+                advertising={report.advertising}
+                promotions={report.promotions}
+                items={report.items}
+                tacosPct={macroFinancials?.tacosPct || 0}
+                currency={report.sales.currency_id}
+              />
+            </div>
+          )}
+
+          {/* TAB 4: MERCADO & TENDÊNCIAS */}
+          {activeTab === 'market' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-market`}>
+              <MarketIntelligenceSection
+                marketIntel={report.market_intel}
+                currency={report.sales.currency_id}
+              />
+            </div>
+          )}
+
+          {/* TAB 5: ATENDIMENTO, PÓS-VENDA & AVALIAÇÕES */}
+          {activeTab === 'post_sale' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-post_sale`}>
+              <PostSaleAndReviewsSection
+                questions={report.questions}
+                postSale={report.post_sale}
+              />
+            </div>
+          )}
+
+          {/* TAB 6: ATENÇÃO & PLANO DE AÇÃO */}
+          {activeTab === 'action_plan' && (
+            <div role="tabpanel" aria-labelledby={`${uid}-tab-action_plan`} className="space-y-6">
+              {/* Prioritized Improvement Recommendations */}
+              {report.recommendations && report.recommendations.length > 0 && (
+                <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="flex items-center gap-2">
+                    <Sparkles className="h-5 w-5 text-cyan-600 dark:text-laser-400" />
+                    <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                      Plano de Melhorias Priorizado ({report.recommendations.length})
+                    </h3>
+                  </div>
+                  <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {report.recommendations.map((rec: HubImprovementRecommendation, idx: number) => {
+                      const style = PRIORITY_STYLES[rec.priority] || PRIORITY_STYLES.media;
+                      return (
+                        <article key={idx} className={`rounded-xl border p-4 text-xs ${style.cls}`}>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="rounded-full bg-black/10 px-2 py-0.5 text-[10px] font-black dark:bg-white/10">
+                              {style.label} · {rec.category}
+                            </span>
+                          </div>
+                          <h4 className="mt-2 text-xs font-extrabold">{rec.title}</h4>
+                          <p className="mt-1 opacity-90">{rec.evidence}</p>
+                          <p className="mt-1 font-semibold opacity-90">Impacto: {rec.impact}</p>
+                          {rec.action_steps && rec.action_steps.length > 0 && (
+                            <ul className="mt-2 list-disc space-y-0.5 pl-4 opacity-90">
+                              {rec.action_steps.map((step, sIdx) => (
+                                <li key={sIdx}>{step}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </article>
+                      );
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Needs Attention Paginated Table */}
+              {((report.needs_attention && report.needs_attention.length > 0) ||
+                (report.items && report.items.some((it) => (it.attention_reasons || []).length > 0))) && (
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
               <div className="mb-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
                 <div className="flex items-center gap-2">
                   <AlertCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" aria-hidden="true" />
@@ -1288,6 +1543,8 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                 }}
               />
             </section>
+              )}
+            </div>
           )}
         </div>
       )}

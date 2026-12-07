@@ -202,6 +202,8 @@ export interface HubSalesMetrics {
   net_revenue?: number;
   net_revenue_pct?: number;
   total_product_cost?: number;
+  total_ads_cost?: number;
+  tacos_pct?: number;
   fixed_costs_monthly?: number;
   fixed_costs_period?: number;
   contribution_profit?: number;
@@ -269,6 +271,21 @@ export interface HubListingMetric {
   free_shipping: boolean;
   catalog_listing: boolean;
   price: number;
+  regular_price?: number;
+  promo_price?: number;
+  promo_discount_pct?: number;
+  active_promotion_type?: string;
+  estimated_unit_fee?: number;
+  estimated_fee_pct?: number;
+  estimated_unit_net?: number;
+  review_average?: number;
+  review_count?: number;
+  ad_spend?: number;
+  ad_revenue?: number;
+  ad_clicks?: number;
+  ad_impressions?: number;
+  ad_acos?: number;
+  ad_status?: string;
   currency_id?: string;
   available_quantity: number;
   sold_quantity: number;
@@ -313,6 +330,167 @@ export interface HubImprovementRecommendation {
   affected_items?: string[];
 }
 
+export interface HubBillingChargeGroup {
+  label: string;
+  type?: string;
+  amount: number;
+}
+
+export interface HubBillingPeriodSummary {
+  key: string;
+  date_from?: string;
+  date_to?: string;
+  status?: string;
+  expiration_date?: string;
+  total_charges: number;
+  sale_fees: number;
+  shipping_charges: number;
+  ads_charges: number;
+  other_charges: number;
+  bonuses: number;
+  total_paid: number;
+  total_debt: number;
+  documents_count: number;
+  charge_breakdown?: HubBillingChargeGroup[];
+}
+
+export interface HubBillingSummaryMetrics {
+  currency_id?: string;
+  total_charges: number;
+  sale_fees: number;
+  shipping_charges: number;
+  ads_charges: number;
+  other_charges: number;
+  bonuses: number;
+  total_paid: number;
+  total_debt: number;
+  documents_count: number;
+  periods?: HubBillingPeriodSummary[];
+}
+
+export interface HubAdCampaignMetric {
+  id: number;
+  name: string;
+  status: string;
+  strategy?: string;
+  budget: number;
+  acos_target?: number;
+  spend: number;
+  revenue: number;
+  impressions: number;
+  clicks: number;
+  ctr_pct: number;
+  cpc: number;
+  acos_pct: number;
+  roas: number;
+  units: number;
+}
+
+export interface HubAdvertisingMetrics {
+  enabled: boolean;
+  advertiser_id?: number;
+  advertiser_name?: string;
+  currency_id?: string;
+  note?: string;
+  total_spend: number;
+  total_revenue: number;
+  direct_revenue: number;
+  indirect_revenue: number;
+  impressions: number;
+  clicks: number;
+  ctr_pct: number;
+  cpc: number;
+  acos_pct: number;
+  roas: number;
+  cvr_pct: number;
+  attributed_units: number;
+  active_campaigns: number;
+  campaigns?: HubAdCampaignMetric[];
+}
+
+export interface HubPromotionCampaignMetric {
+  id: string;
+  name: string;
+  type: string;
+  status: string;
+  start_date?: string;
+  finish_date?: string;
+  deadline_date?: string;
+  meli_percent?: number;
+  seller_percent?: number;
+}
+
+export interface HubPromotionsMetrics {
+  active_count: number;
+  candidate_count: number;
+  discounted_items_count: number;
+  campaigns?: HubPromotionCampaignMetric[];
+}
+
+export interface HubClaimMetric {
+  id: number;
+  status: string;
+  stage?: string;
+  type?: string;
+  reason_id?: string;
+  reason_detail?: string;
+  resource_id?: string;
+  date_created?: string;
+  last_updated?: string;
+}
+
+export interface HubUnreadMessagePack {
+  resource: string;
+  pack_id?: string;
+  count: number;
+}
+
+export interface HubProductReviewHighlight {
+  item_id: string;
+  item_title?: string;
+  rate: number;
+  title?: string;
+  content?: string;
+  date_created?: string;
+}
+
+export interface HubPostSaleMetrics {
+  open_claims_count: number;
+  recent_claims_count: number;
+  unread_messages_count: number;
+  unread_conversations_count: number;
+  reviewed_items_count: number;
+  total_reviews_count: number;
+  avg_store_rating: number;
+  claims?: HubClaimMetric[];
+  unread_packs?: HubUnreadMessagePack[];
+  recent_reviews?: HubProductReviewHighlight[];
+}
+
+export interface HubTrendKeywordMetric {
+  keyword: string;
+  url?: string;
+  group?: string;
+}
+
+export interface HubCategoryHighlightMetric {
+  position: number;
+  id: string;
+  type: string;
+  title?: string;
+  price?: number;
+  permalink?: string;
+}
+
+export interface HubMarketIntelligenceMetrics {
+  site_id?: string;
+  primary_category_id?: string;
+  primary_category_name?: string;
+  category_item_share?: number;
+  trends?: HubTrendKeywordMetric[];
+  best_sellers?: HubCategoryHighlightMetric[];
+}
+
 export interface HubStoreMetricsReport {
   marketplace: HubMarketplaceID;
   account_key: string;
@@ -327,5 +505,10 @@ export interface HubStoreMetricsReport {
   needs_attention?: HubListingMetric[];
   items?: HubListingMetric[];
   recommendations?: HubImprovementRecommendation[];
+  billing_summary?: HubBillingSummaryMetrics;
+  advertising?: HubAdvertisingMetrics;
+  promotions?: HubPromotionsMetrics;
+  post_sale?: HubPostSaleMetrics;
+  market_intel?: HubMarketIntelligenceMetrics;
   warnings?: string[];
 }

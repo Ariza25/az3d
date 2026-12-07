@@ -112,6 +112,13 @@ func GenerateStoreMetricsPDF(r domain.StoreMetricsReport) ([]byte, error) {
 		drawAttentionTable(pdf, tr, r.NeedsAttention)
 	}
 
+	if hasExtraIntelligence(r) {
+		pdf.Ln(6)
+		ensureSpace(pdf, 58)
+		drawSectionTitle(pdf, tr, "7. DRE Oficial, Publicidade (Ads), Promoções, Pós-Venda e Mercado")
+		drawExtraIntelligenceSection(pdf, tr, r)
+	}
+
 	// =========================================================================
 	// ACTION PLAN: PRIORITIZED RECOMMENDATIONS
 	// =========================================================================
@@ -120,7 +127,11 @@ func GenerateStoreMetricsPDF(r domain.StoreMetricsReport) ([]byte, error) {
 	} else {
 		pdf.Ln(7)
 	}
-	drawSectionTitle(pdf, tr, "7. Plano de Ação Priorizado (Onde Melhorar)")
+	planTitle := "7. Plano de Ação Priorizado (Onde Melhorar)"
+	if hasExtraIntelligence(r) {
+		planTitle = "8. Plano de Ação Priorizado (Onde Melhorar)"
+	}
+	drawSectionTitle(pdf, tr, planTitle)
 	for i, rec := range r.Recommendations {
 		drawRecommendationCard(pdf, tr, i+1, rec)
 	}
@@ -1036,6 +1047,126 @@ func drawWarningsBox(pdf *fpdf.Fpdf, tr func(string) string, warnings []string) 
 		pdf.MultiCell(174, 4.0, tr("- "+w), "", "L", false)
 	}
 	pdf.SetY(y + boxH + 2)
+}
+
+func hasExtraIntelligence(r domain.StoreMetricsReport) bool {
+	return r.BillingSummary != nil || r.Advertising != nil || r.Promotions != nil || r.PostSale != nil || r.MarketIntel != nil
+}
+
+func drawExtraIntelligenceSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsReport) {
+	// 2x2 grid of clean summary cards (90mm x 32mm each, 2mm gap).
+	type miniCard struct {
+		title  string
+		accent rgb
+		lines  []string
+	}
+	var cards []miniCard
+
+	if bs := r.BillingSummary; bs != nil && len(bs.Periods) > 0 {
+		cards = append(cards, miniCard{
+			title:  fmt.Sprintf("DRE Faturamento ML (%d períodos)", len(bs.Periods)),
+			accent: colBlue,
+			lines: []string{
+				fmt.Sprintf("Total encargos: %s | Bonificações: %s", formatBRL(bs.TotalCharges), formatBRL(bs.Bonuses)),
+				fmt.Sprintf("Venda: %s | Envios: %s | Ads: %s", formatBRL(bs.SaleFees), formatBRL(bs.ShippingCharges), formatBRL(bs.AdsCharges)),
+				fmt.Sprintf("Pago: %s | Saldo devedor: %s | Docs: %d", formatBRL(bs.TotalPaid), formatBRL(bs.TotalDebt), bs.DocumentsCount),
+			},
+		})
+	}
+
+	if ad := r.Advertising; ad != nil {
+		if ad.Enabled {
+			cards = append(cards, miniCard{
+				title:  fmt.Sprintf("Product Ads (%d camp. ativas)", ad.ActiveCampaigns),
+				accent: colGreen,
+				lines: []string{
+					fmt.Sprintf("Investido: %s | Receita Ads: %s", formatBRL(ad.TotalSpend), formatBRL(ad.TotalRevenue)),
+					fmt.Sprintf("ROAS: %.2fx | ACOS: %.1f%% | TACOS: %.1f%%", ad.ROAS, ad.ACOS, r.Sales.TACOS),
+					fmt.Sprintf("Cliques: %s | Impressões: %s | CTR: %.2f%%", formatInt(ad.Clicks), formatInt(ad.Impressions), ad.CTR),
+				},
+			})
+		} else {
+			cards = append(cards, miniCard{
+				title:  "Product Ads",
+				accent: colMuted,
+				lines: []string{
+					truncateStr(fallbackStr(ad.Note, "Product Ads ainda não ativado nesta conta."), 64),
+				},
+			})
+		}
+	}
+
+	if ps := r.PostSale; ps != nil {
+		ratingStr := "Sem avaliações"
+		if ps.TotalReviewsCount > 0 {
+			ratingStr = fmt.Sprintf("%.2f/5,0 (%d avaliações em %d anúncios)", ps.AvgStoreRating, ps.TotalReviewsCount, ps.ReviewedItemsCount)
+		}
+		cards = append(cards, miniCard{
+			title:  "Pós-Venda & Avaliações",
+			accent: colAmber,
+			lines: []string{
+				fmt.Sprintf("Reclamações abertas: %d | Recentes: %d", ps.OpenClaimsCount, ps.RecentClaimsCount),
+				fmt.Sprintf("Mensagens não lidas: %d (%d conversas)", ps.UnreadMessagesCount, ps.UnreadConversationsCount),
+				"Avaliações produtos: " + ratingStr,
+			},
+		})
+	}
+
+	if pr := r.Promotions; pr != nil {
+		cards = append(cards, miniCard{
+			title:  "Promoções & Ofertas",
+			accent: colNavy,
+			lines: []string{
+				fmt.Sprintf("Campanhas ativas: %d | Elegíveis/convites: %d", pr.ActiveCount, pr.CandidateCount),
+				fmt.Sprintf("Anúncios com preço promocional ativo: %d", pr.DiscountedItemsCount),
+			},
+		})
+	}
+
+	if mi := r.MarketIntel; mi != nil && (len(mi.Trends) > 0 || len(mi.BestSellers) > 0) {
+		topKws := make([]string, 0, 4)
+		for i := 0; i < len(mi.Trends) && i < 4; i++ {
+			topKws = append(topKws, mi.Trends[i].Keyword)
+		}
+		cards = append(cards, miniCard{
+			title:  truncateStr("Mercado: "+fallbackStr(mi.PrimaryCategoryName, mi.PrimaryCategoryID), 42),
+			accent: colBlue,
+			lines: []string{
+				fmt.Sprintf("Tendências coletadas: %d | Top Mais Vendidos: %d", len(mi.Trends), len(mi.BestSellers)),
+				truncateStr("Em alta: "+strings.Join(topKws, ", "), 64),
+			},
+		})
+	}
+
+	cardW := 89.0
+	gap := 4.0
+	cardH := 23.0
+	for i := 0; i < len(cards); i += 2 {
+		ensureSpace(pdf, cardH+4)
+		rowY := pdf.GetY()
+		for col := 0; col < 2 && i+col < len(cards); col++ {
+			c := cards[i+col]
+			x := 14.0 + float64(col)*(cardW+gap)
+			setFill(pdf, colCardBg)
+			setDraw(pdf, colBorder)
+			pdf.RoundedRect(x, rowY, cardW, cardH, 1.8, "1234", "FD")
+			setFill(pdf, c.accent)
+			pdf.Rect(x, rowY+0.6, 2.2, cardH-1.2, "F")
+
+			pdf.SetXY(x+4.5, rowY+2.5)
+			pdf.SetFont("Helvetica", "B", 8.0)
+			setText(pdf, colNavy)
+			pdf.CellFormat(cardW-7, 4.2, tr(c.title), "", 1, "L", false, 0, "")
+
+			pdf.SetFont("Helvetica", "", 7.1)
+			setText(pdf, colText)
+			for li, line := range c.lines {
+				pdf.SetXY(x+4.5, rowY+7.6+float64(li)*4.4)
+				pdf.CellFormat(cardW-7, 4.0, tr(truncateStr(line, 66)), "", 0, "L", false, 0, "")
+			}
+		}
+		pdf.SetY(rowY + cardH + 3.0)
+	}
 }
 
 func ensureSpace(pdf *fpdf.Fpdf, neededMM float64) {

@@ -88,6 +88,11 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		unansweredQs    []QuestionRecord
 		unansweredTot   int
 		answeredQs      []QuestionRecord
+		billingSummary  *domain.BillingSummaryMetrics
+		adsMetrics      *domain.AdvertisingMetrics
+		itemAdsMap      map[string]ItemAdsSnapshot
+		promotions      *domain.PromotionsMetrics
+		postSale        *domain.PostSaleMetrics
 	)
 
 	addWarn := func(msg string) {
@@ -227,6 +232,38 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		}
 		answeredQs = list
 	})
+	runAsync(func() {
+		bs, e := p.GetBillingSummary(ctx, accountKey, report.Seller.SiteID, from, now)
+		if e != nil {
+			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + e.Error())
+			return
+		}
+		billingSummary = bs
+	})
+	runAsync(func() {
+		am, im, e := p.GetProductAdsMetrics(ctx, accountKey, report.Seller.SiteID, from, now)
+		if e != nil {
+			addWarn("Falha ao consultar Product Ads (/advertising): " + e.Error())
+			return
+		}
+		adsMetrics = am
+		itemAdsMap = im
+	})
+	runAsync(func() {
+		pr, e := p.GetSellerPromotions(ctx, accountKey, userID)
+		if e != nil {
+			addWarn("Falha ao consultar promoções da conta (/seller-promotions): " + e.Error())
+			return
+		}
+		promotions = pr
+	})
+	runAsync(func() {
+		ps, warns := p.GetPostSaleSummary(ctx, accountKey, userID)
+		for _, w := range warns {
+			addWarn(w)
+		}
+		postSale = ps
+	})
 
 	wg.Wait()
 
@@ -266,10 +303,22 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	itemMetrics := make([]domain.ListingMetric, 0, len(rawItems))
 	titleByID := make(map[string]string, len(rawItems))
+	catFreq := make(map[string]int)
 	for _, raw := range rawItems {
 		lm := parseListingMetric(raw, unhealthySet, warningSet, missingGTINSet, itemSalesMap)
 		if lm.ID == "" {
 			continue
+		}
+		if snap, ok := itemAdsMap[lm.ID]; ok {
+			lm.AdSpend = snap.Spend
+			lm.AdRevenue = snap.Revenue
+			lm.AdClicks = snap.Clicks
+			lm.AdImpressions = snap.Impressions
+			lm.AdACOS = snap.ACOS
+			lm.AdStatus = snap.Status
+		}
+		if lm.CategoryID != "" {
+			catFreq[lm.CategoryID]++
 		}
 		titleByID[lm.ID] = lm.Title
 		itemMetrics = append(itemMetrics, lm)
@@ -277,17 +326,94 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	report.Questions = buildQuestionsMetrics(unansweredQs, unansweredTot, answeredQs, titleByID, now)
 
-	// 5. Enrich analyzed items concurrently (bounded to 5 workers) with visits, /performance,
-	// and /purchase_experience for items in unhealthy/warning gauge.
-	enrichListings(ctx, p, accountKey, itemMetrics, from, now, addWarn)
+	// Identify dominant category for Market Intelligence (Trends + Top 20 Best Sellers).
+	primaryCatID := ""
+	primaryCatShare := 0
+	for cid, cnt := range catFreq {
+		if cnt > primaryCatShare || (cnt == primaryCatShare && cid < primaryCatID) {
+			primaryCatID = cid
+			primaryCatShare = cnt
+		}
+	}
 
-	// Recompute per-item conversion rate and attention flags after enrichment.
+	// 5. Enrich analyzed items concurrently (bounded to 5 workers) with visits, /performance,
+	// /purchase_experience, /sale_price, /listing_prices (cached), and /reviews/item,
+	// while also fetching Category Market Intelligence concurrently.
+	var marketIntel *domain.MarketIntelligenceMetrics
+	var intelWG sync.WaitGroup
+	intelWG.Add(1)
+	go func() {
+		defer intelWG.Done()
+		mi, miErr := p.GetCategoryMarketIntel(ctx, accountKey, report.Seller.SiteID, primaryCatID, primaryCatShare)
+		if miErr != nil {
+			addWarn("Falha ao consultar inteligência de mercado (tendências/mais vendidos): " + miErr.Error())
+			return
+		}
+		marketIntel = mi
+	}()
+
+	recentReviews := enrichListings(ctx, p, accountKey, report.Seller.SiteID, itemMetrics, from, now, addWarn)
+	intelWG.Wait()
+
+	// Recompute per-item conversion rate, estimated net, promo counters, review aggregates, and attention flags.
+	discountedItemsCount := 0
+	reviewedItemsCount := 0
+	totalReviewsCount := 0
+	weightedRatingSum := 0.0
 	for i := range itemMetrics {
 		it := &itemMetrics[i]
 		if it.PeriodVisits > 0 && it.PeriodOrders > 0 {
 			it.ConversionRatePct = round2(float64(it.PeriodOrders) * 100.0 / float64(it.PeriodVisits))
 		}
+		if it.PromoDiscountPct > 0 {
+			discountedItemsCount++
+		}
+		if it.ReviewCount > 0 && it.ReviewAverage > 0 {
+			reviewedItemsCount++
+			totalReviewsCount += it.ReviewCount
+			weightedRatingSum += it.ReviewAverage * float64(it.ReviewCount)
+		}
 		it.AttentionReasons = evaluateAttentionReasons(*it, ordersAvailable)
+	}
+
+	// Wire all 6 intelligence blocks onto the report.
+	report.BillingSummary = billingSummary
+	report.Advertising = adsMetrics
+	if promotions == nil && discountedItemsCount > 0 {
+		promotions = &domain.PromotionsMetrics{}
+	}
+	if promotions != nil {
+		promotions.DiscountedItemsCount = discountedItemsCount
+		report.Promotions = promotions
+	}
+	if postSale == nil && (reviewedItemsCount > 0 || len(recentReviews) > 0) {
+		postSale = &domain.PostSaleMetrics{}
+	}
+	if postSale != nil {
+		postSale.ReviewedItemsCount = reviewedItemsCount
+		postSale.TotalReviewsCount = totalReviewsCount
+		if totalReviewsCount > 0 {
+			postSale.AvgStoreRating = round2(weightedRatingSum / float64(totalReviewsCount))
+		}
+		sort.Slice(recentReviews, func(i, j int) bool {
+			return recentReviews[i].DateCreated > recentReviews[j].DateCreated
+		})
+		if len(recentReviews) > 12 {
+			recentReviews = recentReviews[:12]
+		}
+		postSale.RecentReviews = recentReviews
+		report.PostSale = postSale
+	}
+	report.MarketIntel = marketIntel
+
+	// Reflect Product Ads spend on Sales summary & TACOS.
+	if adsMetrics != nil && adsMetrics.TotalSpend > 0 {
+		report.Sales.TotalAdsCost = round2(adsMetrics.TotalSpend)
+		report.Sales.NetProfit = round2(report.Sales.NetRevenue - report.Sales.TotalAdsCost)
+		if report.Sales.GrossRevenue > 0 {
+			report.Sales.TACOS = round2(report.Sales.TotalAdsCost * 100.0 / report.Sales.GrossRevenue)
+			report.Sales.NetMarginPct = round2(report.Sales.NetProfit * 100.0 / report.Sales.GrossRevenue)
+		}
 	}
 
 	// 6. Build Catalog Summary.
@@ -308,14 +434,41 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	return report, nil
 }
 
-func enrichListings(ctx context.Context, p *Provider, accountKey string, items []domain.ListingMetric, from, to time.Time, addWarn func(string)) {
+func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string, items []domain.ListingMetric, from, to time.Time, addWarn func(string)) []domain.ProductReviewHighlight {
 	if len(items) == 0 {
-		return
+		return nil
 	}
 	const maxWorkers = 5
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
 	var warnOncePerf, warnOnceVisits, warnOnceExp sync.Once
+
+	// Deduplicated fee estimate cache: many listings share identical (category, listing_type, logistic_type, price).
+	var feeMu sync.Mutex
+	feeCache := make(map[string]*ListingFeeEstimate)
+	getCachedFee := func(categoryID, listingTypeID, logisticType string, price float64) *ListingFeeEstimate {
+		if price <= 0 {
+			return nil
+		}
+		key := fmt.Sprintf("%s|%s|%s|%.2f", categoryID, listingTypeID, logisticType, price)
+		feeMu.Lock()
+		cached, exists := feeCache[key]
+		feeMu.Unlock()
+		if exists {
+			return cached
+		}
+		est, err := p.GetListingFeeEstimate(ctx, accountKey, siteID, categoryID, listingTypeID, logisticType, price)
+		if err != nil {
+			est = nil
+		}
+		feeMu.Lock()
+		feeCache[key] = est
+		feeMu.Unlock()
+		return est
+	}
+
+	var reviewsMu sync.Mutex
+	var collectedReviews []domain.ProductReviewHighlight
 
 	for i := range items {
 		idx := i
@@ -348,6 +501,38 @@ func enrichListings(ctx context.Context, p *Provider, accountKey string, items [
 				})
 			}
 
+			// Active promotional price (/items/{id}/sale_price?context=channel_marketplace).
+			effectivePrice := it.Price
+			if sp, err := p.GetItemSalePrice(ctx, accountKey, it.ID); err == nil && sp != nil && sp.Amount > 0 {
+				effectivePrice = sp.Amount
+				if sp.RegularAmount > sp.Amount {
+					it.RegularPrice = sp.RegularAmount
+					it.PromoPrice = sp.Amount
+					it.PromoDiscountPct = round2((sp.RegularAmount - sp.Amount) * 100.0 / sp.RegularAmount)
+					it.ActivePromotionType = sp.PromotionType
+				}
+			}
+
+			// Official unit sale fee estimate (/sites/MLB/listing_prices, cached by category+type+price).
+			if est := getCachedFee(it.CategoryID, it.ListingTypeID, it.LogisticType, effectivePrice); est != nil && est.SaleFeeAmount > 0 {
+				it.EstimatedUnitFee = est.SaleFeeAmount
+				if effectivePrice > 0 {
+					it.EstimatedFeePct = round2(est.SaleFeeAmount * 100.0 / effectivePrice)
+					it.EstimatedUnitNet = round2(effectivePrice - est.SaleFeeAmount)
+				}
+			}
+
+			// Product buyer reviews (/reviews/item/{id}?limit=3).
+			if rev, err := p.GetItemReviewsSummary(ctx, accountKey, it.ID, it.Title); err == nil && rev != nil && rev.TotalReviews > 0 {
+				it.ReviewAverage = rev.RatingAverage
+				it.ReviewCount = rev.TotalReviews
+				if len(rev.RecentReviews) > 0 {
+					reviewsMu.Lock()
+					collectedReviews = append(collectedReviews, rev.RecentReviews...)
+					reviewsMu.Unlock()
+				}
+			}
+
 			// Purchase Experience details for items losing exposure or in warning state.
 			if it.HealthGauge == "unhealthy" || it.HealthGauge == "warning" {
 				if exp, err := p.GetPurchaseExperience(ctx, accountKey, it.ID, it.UserProductID); err == nil && exp != nil {
@@ -368,6 +553,7 @@ func enrichListings(ctx context.Context, p *Provider, accountKey string, items [
 		}()
 	}
 	wg.Wait()
+	return collectedReviews
 }
 
 func parseSellerProfile(raw map[string]any, fallbackID string) domain.SellerProfileMetrics {
@@ -1384,6 +1570,60 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 			ActionSteps: []string{
 				"Para produtos de ticket mais baixo onde parcelamento pesa menos, testar anúncio Clássico (gold_special) com preço mais agressivo.",
 				"Para ticket médio alto, manter Premium (gold_pro) já precificado com margem para a tarifa integral.",
+			},
+		})
+	}
+
+	// 11. Post-sale active claims or unread buyer messages.
+	if r.PostSale != nil && (r.PostSale.OpenClaimsCount > 0 || r.PostSale.UnreadMessagesCount > 0) {
+		prio := "alta"
+		if r.PostSale.OpenClaimsCount > 0 {
+			prio = "critica"
+		}
+		recs = append(recs, domain.ImprovementRecommendation{
+			Priority: prio,
+			Category: "Pós-Venda",
+			Title:    "Atuar imediatamente em reclamações abertas e mensagens pós-venda pendentes",
+			Evidence: fmt.Sprintf("%d reclamação(ões) aberta(s) e %d mensagem(ns) pós-venda não lida(s) em %d conversa(s).",
+				r.PostSale.OpenClaimsCount, r.PostSale.UnreadMessagesCount, r.PostSale.UnreadConversationsCount),
+			Impact: "Resolver reclamações antes da mediação protege a cor do termômetro e evita cancelamentos com impacto negativo.",
+			ActionSteps: []string{
+				"Responder todas as mensagens pós-venda não lidas com orientação objetiva (rastreio, uso ou solução imediata).",
+				"Tratar reclamações em aberto ainda na etapa 'claim' para evitar escalonamento para mediação ('dispute').",
+			},
+		})
+	}
+
+	// 12. Product Ads efficiency check.
+	if r.Advertising != nil && r.Advertising.Enabled && r.Advertising.TotalSpend > 0 {
+		if r.Advertising.TotalRevenue == 0 || r.Advertising.ACOS > 25.0 {
+			recs = append(recs, domain.ImprovementRecommendation{
+				Priority: "alta",
+				Category: "Product Ads",
+				Title:    "Otimizar ACOS das campanhas de Product Ads para proteger a margem",
+				Evidence: fmt.Sprintf("Investimento em Ads: R$ %.2f | Receita atribuída: R$ %.2f | ACOS: %.1f%% | ROAS: %.2fx.",
+					r.Advertising.TotalSpend, r.Advertising.TotalRevenue, r.Advertising.ACOS, r.Advertising.ROAS),
+				Impact: "Pausar anúncios com muitos cliques e zero venda redireciona verba para itens de maior conversão e ROAS.",
+				ActionSteps: []string{
+					"Revisar na aba 'Publicidade (Ads) & Promoções' os itens com gasto sem retorno e pausá-los na campanha.",
+					"Ajustar o ACOS objetivo da campanha para no máximo a margem líquida de contribuição dos produtos.",
+				},
+			})
+		}
+	}
+
+	// 13. Eligible Promotions invitations.
+	if r.Promotions != nil && r.Promotions.CandidateCount > 0 {
+		recs = append(recs, domain.ImprovementRecommendation{
+			Priority: "oportunidade",
+			Category: "Promoções",
+			Title:    "Avaliar campanhas promocionais elegíveis na Central de Promoções",
+			Evidence: fmt.Sprintf("Existem %d campanha(s) promocionais com convite/elegibilidade aberta e %d ativa(s).",
+				r.Promotions.CandidateCount, r.Promotions.ActiveCount),
+			Impact: "Participar de campanhas cofinanciadas pelo Mercado Livre eleva a visibilidade e acelera o giro sem sacrificar toda a margem.",
+			ActionSteps: []string{
+				"Priorizar campanhas cofinanciadas onde o Mercado Livre absorve parte do desconto (ver coluna '% ML').",
+				"Confirmar a tarifa estimada e o custo 3D antes de ativar descontos para garantir margem positiva.",
 			},
 		})
 	}

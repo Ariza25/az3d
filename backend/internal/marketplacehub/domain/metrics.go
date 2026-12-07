@@ -25,6 +25,11 @@ type StoreMetricsReport struct {
 	NeedsAttention  []ListingMetric             `json:"needs_attention,omitempty"`
 	Items           []ListingMetric             `json:"items,omitempty"`
 	Recommendations []ImprovementRecommendation `json:"recommendations,omitempty"`
+	BillingSummary  *BillingSummaryMetrics      `json:"billing_summary,omitempty"`
+	Advertising     *AdvertisingMetrics         `json:"advertising,omitempty"`
+	Promotions      *PromotionsMetrics          `json:"promotions,omitempty"`
+	PostSale        *PostSaleMetrics            `json:"post_sale,omitempty"`
+	MarketIntel     *MarketIntelligenceMetrics  `json:"market_intel,omitempty"`
 	Warnings        []string                    `json:"warnings,omitempty"`
 }
 
@@ -102,6 +107,8 @@ type SalesMetrics struct {
 	NetRevenue            float64 `json:"net_revenue"`
 	NetRevenuePct         float64 `json:"net_revenue_pct"`
 	TotalProductCost      float64 `json:"total_product_cost"`
+	TotalAdsCost          float64 `json:"total_ads_cost,omitempty"`
+	TACOS                 float64 `json:"tacos_pct,omitempty"`
 	FixedCostsMonthly     float64 `json:"fixed_costs_monthly"`
 	FixedCostsPeriod      float64 `json:"fixed_costs_period"`
 	ContributionProfit    float64 `json:"contribution_profit"`
@@ -179,6 +186,21 @@ type ListingMetric struct {
 	FreeShipping           bool     `json:"free_shipping"`
 	CatalogListing         bool     `json:"catalog_listing"`
 	Price                  float64  `json:"price"`
+	RegularPrice           float64  `json:"regular_price,omitempty"`
+	PromoPrice             float64  `json:"promo_price,omitempty"`
+	PromoDiscountPct       float64  `json:"promo_discount_pct,omitempty"`
+	ActivePromotionType    string   `json:"active_promotion_type,omitempty"`
+	EstimatedUnitFee       float64  `json:"estimated_unit_fee,omitempty"`
+	EstimatedFeePct        float64  `json:"estimated_fee_pct,omitempty"`
+	EstimatedUnitNet       float64  `json:"estimated_unit_net,omitempty"`
+	ReviewAverage          float64  `json:"review_average,omitempty"`
+	ReviewCount            int      `json:"review_count,omitempty"`
+	AdSpend                float64  `json:"ad_spend,omitempty"`
+	AdRevenue              float64  `json:"ad_revenue,omitempty"`
+	AdClicks               int      `json:"ad_clicks,omitempty"`
+	AdImpressions          int      `json:"ad_impressions,omitempty"`
+	AdACOS                 float64  `json:"ad_acos,omitempty"`
+	AdStatus               string   `json:"ad_status,omitempty"`
 	CurrencyID             string   `json:"currency_id,omitempty"`
 	AvailableQuantity      int      `json:"available_quantity"`
 	SoldQuantity           int      `json:"sold_quantity"`
@@ -222,4 +244,179 @@ type ImprovementRecommendation struct {
 	Impact        string   `json:"impact"`
 	ActionSteps   []string `json:"action_steps"`
 	AffectedItems []string `json:"affected_items,omitempty"`
+}
+
+// BillingSummaryMetrics consolidates official Mercado Livre monthly billing statements (DRE).
+type BillingSummaryMetrics struct {
+	CurrencyID      string                 `json:"currency_id,omitempty"`
+	TotalCharges    float64                `json:"total_charges"`
+	SaleFees        float64                `json:"sale_fees"`
+	ShippingCharges float64                `json:"shipping_charges"`
+	AdsCharges      float64                `json:"ads_charges"`
+	OtherCharges    float64                `json:"other_charges"`
+	Bonuses         float64                `json:"bonuses"`
+	TotalPaid       float64                `json:"total_paid"`
+	TotalDebt       float64                `json:"total_debt"`
+	DocumentsCount  int                    `json:"documents_count"`
+	Periods         []BillingPeriodSummary `json:"periods,omitempty"`
+}
+
+// BillingPeriodSummary captures one official ML monthly billing period from /billing/integration/periods/key/{KEY}/summary/details.
+type BillingPeriodSummary struct {
+	Key             string               `json:"key"`
+	DateFrom        string               `json:"date_from,omitempty"`
+	DateTo          string               `json:"date_to,omitempty"`
+	Status          string               `json:"status,omitempty"`
+	ExpirationDate  string               `json:"expiration_date,omitempty"`
+	TotalCharges    float64              `json:"total_charges"`
+	SaleFees        float64              `json:"sale_fees"`
+	ShippingCharges float64              `json:"shipping_charges"`
+	AdsCharges      float64              `json:"ads_charges"`
+	OtherCharges    float64              `json:"other_charges"`
+	Bonuses         float64              `json:"bonuses"`
+	TotalPaid       float64              `json:"total_paid"`
+	TotalDebt       float64              `json:"total_debt"`
+	DocumentsCount  int                  `json:"documents_count"`
+	ChargeBreakdown []BillingChargeGroup `json:"charge_breakdown,omitempty"`
+}
+
+// BillingChargeGroup aggregates one charge label/category inside a billing statement.
+type BillingChargeGroup struct {
+	Label  string  `json:"label"`
+	Type   string  `json:"type,omitempty"`
+	Amount float64 `json:"amount"`
+}
+
+// AdvertisingMetrics captures Mercado Livre Product Ads performance at store & campaign level.
+type AdvertisingMetrics struct {
+	Enabled         bool               `json:"enabled"`
+	AdvertiserID    int64              `json:"advertiser_id,omitempty"`
+	AdvertiserName  string             `json:"advertiser_name,omitempty"`
+	CurrencyID      string             `json:"currency_id,omitempty"`
+	Note            string             `json:"note,omitempty"`
+	TotalSpend      float64            `json:"total_spend"`
+	TotalRevenue    float64            `json:"total_revenue"`
+	DirectRevenue   float64            `json:"direct_revenue"`
+	IndirectRevenue float64            `json:"indirect_revenue"`
+	Impressions     int                `json:"impressions"`
+	Clicks          int                `json:"clicks"`
+	CTR             float64            `json:"ctr_pct"`
+	CPC             float64            `json:"cpc"`
+	ACOS            float64            `json:"acos_pct"`
+	ROAS            float64            `json:"roas"`
+	CVR             float64            `json:"cvr_pct"`
+	AttributedUnits int                `json:"attributed_units"`
+	ActiveCampaigns int                `json:"active_campaigns"`
+	Campaigns       []AdCampaignMetric `json:"campaigns,omitempty"`
+}
+
+// AdCampaignMetric represents one Product Ads campaign with period KPIs.
+type AdCampaignMetric struct {
+	ID          int64   `json:"id"`
+	Name        string  `json:"name"`
+	Status      string  `json:"status"`
+	Strategy    string  `json:"strategy,omitempty"`
+	Budget      float64 `json:"budget"`
+	ACOSTarget  float64 `json:"acos_target,omitempty"`
+	Spend       float64 `json:"spend"`
+	Revenue     float64 `json:"revenue"`
+	Impressions int     `json:"impressions"`
+	Clicks      int     `json:"clicks"`
+	CTR         float64 `json:"ctr_pct"`
+	CPC         float64 `json:"cpc"`
+	ACOS        float64 `json:"acos_pct"`
+	ROAS        float64 `json:"roas"`
+	Units       int     `json:"units"`
+}
+
+// PromotionsMetrics captures active/eligible seller promotions and discounted items count.
+type PromotionsMetrics struct {
+	ActiveCount          int                       `json:"active_count"`
+	CandidateCount       int                       `json:"candidate_count"`
+	DiscountedItemsCount int                       `json:"discounted_items_count"`
+	Campaigns            []PromotionCampaignMetric `json:"campaigns,omitempty"`
+}
+
+// PromotionCampaignMetric represents one invitation or active campaign in /seller-promotions/users/{user_id}.
+type PromotionCampaignMetric struct {
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Type          string  `json:"type"`
+	Status        string  `json:"status"`
+	StartDate     string  `json:"start_date,omitempty"`
+	FinishDate    string  `json:"finish_date,omitempty"`
+	DeadlineDate  string  `json:"deadline_date,omitempty"`
+	MeliPercent   float64 `json:"meli_percent,omitempty"`
+	SellerPercent float64 `json:"seller_percent,omitempty"`
+}
+
+// PostSaleMetrics consolidates claims/mediations, unread post-sale messages, and product buyer reviews.
+type PostSaleMetrics struct {
+	OpenClaimsCount          int                      `json:"open_claims_count"`
+	RecentClaimsCount        int                      `json:"recent_claims_count"`
+	UnreadMessagesCount      int                      `json:"unread_messages_count"`
+	UnreadConversationsCount int                      `json:"unread_conversations_count"`
+	ReviewedItemsCount       int                      `json:"reviewed_items_count"`
+	TotalReviewsCount        int                      `json:"total_reviews_count"`
+	AvgStoreRating           float64                  `json:"avg_store_rating"`
+	Claims                   []ClaimMetric            `json:"claims,omitempty"`
+	UnreadPacks              []UnreadMessagePack      `json:"unread_packs,omitempty"`
+	RecentReviews            []ProductReviewHighlight `json:"recent_reviews,omitempty"`
+}
+
+// ClaimMetric summarizes one post-purchase claim or mediation from /post-purchase/v1/claims/search.
+type ClaimMetric struct {
+	ID           int64  `json:"id"`
+	Status       string `json:"status"`
+	Stage        string `json:"stage,omitempty"`
+	Type         string `json:"type,omitempty"`
+	ReasonID     string `json:"reason_id,omitempty"`
+	ReasonDetail string `json:"reason_detail,omitempty"`
+	ResourceID   string `json:"resource_id,omitempty"`
+	DateCreated  string `json:"date_created,omitempty"`
+	LastUpdated  string `json:"last_updated,omitempty"`
+}
+
+// UnreadMessagePack represents one buyer conversation pack with unread post-sale messages.
+type UnreadMessagePack struct {
+	Resource string `json:"resource"`
+	PackID   string `json:"pack_id,omitempty"`
+	Count    int    `json:"count"`
+}
+
+// ProductReviewHighlight captures a recent buyer opinion on one of the store's listings.
+type ProductReviewHighlight struct {
+	ItemID      string `json:"item_id"`
+	ItemTitle   string `json:"item_title,omitempty"`
+	Rate        int    `json:"rate"`
+	Title       string `json:"title,omitempty"`
+	Content     string `json:"content,omitempty"`
+	DateCreated string `json:"date_created,omitempty"`
+}
+
+// MarketIntelligenceMetrics captures category search trends and top 20 best sellers for the seller's main category.
+type MarketIntelligenceMetrics struct {
+	SiteID              string                    `json:"site_id,omitempty"`
+	PrimaryCategoryID   string                    `json:"primary_category_id,omitempty"`
+	PrimaryCategoryName string                    `json:"primary_category_name,omitempty"`
+	CategoryItemShare   int                       `json:"category_item_share,omitempty"`
+	Trends              []TrendKeywordMetric      `json:"trends,omitempty"`
+	BestSellers         []CategoryHighlightMetric `json:"best_sellers,omitempty"`
+}
+
+// TrendKeywordMetric is one trending search keyword from /trends/{site_id}/{category_id}.
+type TrendKeywordMetric struct {
+	Keyword string `json:"keyword"`
+	URL     string `json:"url,omitempty"`
+	Group   string `json:"group,omitempty"` // "em_alta" | "mais_desejados" | "populares"
+}
+
+// CategoryHighlightMetric is one ranked entry from /highlights/{site_id}/category/{category_id}.
+type CategoryHighlightMetric struct {
+	Position  int     `json:"position"`
+	ID        string  `json:"id"`
+	Type      string  `json:"type"`
+	Title     string  `json:"title,omitempty"`
+	Price     float64 `json:"price,omitempty"`
+	Permalink string  `json:"permalink,omitempty"`
 }
