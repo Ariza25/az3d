@@ -70,6 +70,13 @@ type OrderDetail struct {
 		ModelDiscountedPrice   float64 `json:"model_discounted_price"`
 		ModelOriginalPrice     float64 `json:"model_original_price"`
 	} `json:"item_list"`
+
+	// Enriched real financial breakdown from GET /api/v2/payment/get_escrow_detail.
+	EscrowLoaded        bool    `json:"-"`
+	EscrowAmount        float64 `json:"-"`
+	SellerSaleFees      float64 `json:"-"` // commission_fee + service_fee + seller_transaction_fee
+	SellerShippingCost  float64 `json:"-"`
+	SellerDiscountTotal float64 `json:"-"` // voucher_from_seller + seller_coin_cash_back
 }
 
 // GetShopInfo calls GET /api/v2/shop/get_shop_info.
@@ -496,6 +503,55 @@ func (p *Provider) GetOrdersDetailBulk(ctx context.Context, accountKey string, o
 		out = append(out, payload.Response.OrderList...)
 	}
 	return out, nil
+}
+
+// GetOrderEscrowDetail calls GET /api/v2/payment/get_escrow_detail for one order to retrieve
+// real Shopee commission, service fee, transaction fee, seller vouchers, shipping cost, and net escrow payout.
+func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN string) (escrowAmount, saleFees, shippingCost, sellerDiscounts float64, ok bool) {
+	if strings.TrimSpace(orderSN) == "" {
+		return 0, 0, 0, 0, false
+	}
+	q := url.Values{}
+	q.Set("order_sn", strings.TrimSpace(orderSN))
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/payment/get_escrow_detail", q, nil)
+	if err != nil || res == nil || res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+		return 0, 0, 0, 0, false
+	}
+
+	var payload struct {
+		Response struct {
+			OrderIncome struct {
+				EscrowAmount           float64 `json:"escrow_amount"`
+				CommissionFee          float64 `json:"commission_fee"`
+				ServiceFee             float64 `json:"service_fee"`
+				SellerTransactionFee   float64 `json:"seller_transaction_fee"`
+				VoucherFromSeller      float64 `json:"voucher_from_seller"`
+				SellerCoinCashBack     float64 `json:"seller_coin_cash_back"`
+				SellerShippingDiscount float64 `json:"seller_shipping_discount"`
+				ReverseShippingFee     float64 `json:"reverse_shipping_fee"`
+				ActualShippingFee      float64 `json:"actual_shipping_fee"`
+				BuyerPaidShippingFee   float64 `json:"buyer_paid_shipping_fee"`
+				ShopeeShippingRebate   float64 `json:"shopee_shipping_rebate"`
+			} `json:"order_income"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	inc := payload.Response.OrderIncome
+	abs := func(v float64) float64 {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	fees := abs(inc.CommissionFee) + abs(inc.ServiceFee) + abs(inc.SellerTransactionFee)
+	disc := abs(inc.VoucherFromSeller) + abs(inc.SellerCoinCashBack)
+	ship := abs(inc.ReverseShippingFee) + abs(inc.SellerShippingDiscount)
+	if netShipGap := inc.ActualShippingFee - inc.BuyerPaidShippingFee - inc.ShopeeShippingRebate; netShipGap > 0.01 {
+		ship += netShipGap
+	}
+	return inc.EscrowAmount, fees, ship, disc, true
 }
 
 func extractShopeeMetricValue(m map[string]any) (float64, bool) {

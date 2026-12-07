@@ -259,6 +259,10 @@ func (h *MarketplaceHandler) StartMarketplaceOAuth(c *gin.Context) {
 		h.startMercadoLivreOAuth(c, tenantID)
 		return
 	}
+	if provider == shopeeProvider {
+		h.startShopeeOAuth(c, tenantID, input.RedirectURI)
+		return
+	}
 	redirectURI := strings.TrimSpace(input.RedirectURI)
 	state := safeState(tenantID, provider)
 

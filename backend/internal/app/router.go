@@ -69,6 +69,7 @@ func registerPublicRoutes(api *gin.RouterGroup, h *Handlers) {
 	api.POST("/quotes/parse-stl", h.Quote.ParseSTLFile)
 	api.GET("/payments/mercadopago/oauth/callback", h.MercadoPago.OAuthCallback)
 	api.GET("/marketplaces/mercadolivre/oauth/callback", h.Marketplace.MercadoLivreOAuthCallback)
+	api.GET("/marketplaces/shopee/oauth/callback", h.Marketplace.ShopeeOAuthCallback)
 	api.GET("/orders/:id/payment-status", h.Order.GetOrderPaymentStatus)
 }
 

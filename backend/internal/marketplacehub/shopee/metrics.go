@@ -203,6 +203,9 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	}()
 	wg2.Wait()
 
+	// Enrich up to 60 paid orders concurrently (max 5 workers) with real Shopee Escrow fees & net payout.
+	enrichShopeeOrdersEscrow(ctx, p, accountKey, orderDetails)
+
 	// Aggregate orders & daily order series.
 	salesMetrics, itemSalesMap, dailyOrders := buildShopeeSales(orderDetails, orderSummaries, from, now)
 
@@ -216,6 +219,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	items := make([]domain.ListingMetric, 0, len(baseItems))
 	var ratingSum float64
 	ratingCount := 0
+	totalReviewComments := 0
 	for _, raw := range baseItems {
 		lm := parseShopeeListing(raw, extraByID, itemSalesMap, bannedSet, st.SellerID)
 		if lm.ID == "" {
@@ -226,6 +230,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 			ratingSum += lm.RatingStar
 			ratingCount++
 		}
+		totalReviewComments += lm.CommentCount
 		items = append(items, lm)
 	}
 
@@ -234,9 +239,14 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		shopPerf.ShopRating = round2(ratingSum / float64(ratingCount))
 	}
 
-	// Compute store conversion rate using 30d views sum from items.
-	if totalViews > 0 && salesMetrics.PaidOrders > 0 {
-		salesMetrics.ConversionRatePct = round2(float64(salesMetrics.PaidOrders) * 100.0 / float64(totalViews))
+	// Compute store conversion rate & revenue per visit using 30d views sum from items.
+	if totalViews > 0 {
+		if salesMetrics.PaidOrders > 0 {
+			salesMetrics.ConversionRatePct = round2(float64(salesMetrics.PaidOrders) * 100.0 / float64(totalViews))
+		}
+		if salesMetrics.GrossRevenue > 0 {
+			salesMetrics.RevenuePerVisit = round2(salesMetrics.GrossRevenue / float64(totalViews))
+		}
 	}
 
 	report.Seller = buildShopeeSellerProfile(st.SellerID, st.SellerName, shopInfo, shopPerf, salesMetrics)
@@ -250,6 +260,17 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	report.Questions = domain.QuestionsMetrics{
 		AvgResponseMinutes:    round2(shopPerf.ChatResponseMins),
 		MedianResponseMinutes: round2(shopPerf.ChatResponseMins),
+	}
+	if ratingCount > 0 || totalReviewComments > 0 || shopPerf.ShopRating > 0 {
+		avgR := shopPerf.ShopRating
+		if avgR == 0 && ratingCount > 0 {
+			avgR = round2(ratingSum / float64(ratingCount))
+		}
+		report.PostSale = &domain.PostSaleMetrics{
+			ReviewedItemsCount: ratingCount,
+			TotalReviewsCount:  max(totalReviewComments, ratingCount),
+			AvgStoreRating:     round2(avgR),
+		}
 	}
 	report.Catalog = buildShopeeCatalogSummary(normalTotal, unlistTotal, reviewTotal, bannedTotal, items)
 	report.Items = items
@@ -322,15 +343,54 @@ func mapShopeePerformanceLevel(rating int, text string, penaltyPoints int) (stri
 }
 
 type shopeeItemSales struct {
-	Orders  int
-	Units   int
-	Revenue float64
+	Orders       int
+	Units        int
+	Revenue      float64
+	SaleFees     float64
+	ShippingCost float64
+	Discounts    float64
+}
+
+func enrichShopeeOrdersEscrow(ctx context.Context, p *Provider, accountKey string, details []OrderDetail) {
+	const maxEscrowOrders = 60
+	const maxWorkers = 5
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	enriched := 0
+	for i := range details {
+		st := strings.ToUpper(strings.TrimSpace(details[i].OrderStatus))
+		if st == "CANCELLED" || st == "IN_CANCEL" || st == "UNPAID" || details[i].OrderSN == "" {
+			continue
+		}
+		if enriched >= maxEscrowOrders {
+			break
+		}
+		enriched++
+		idx := i
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			escrow, fees, ship, disc, ok := p.GetOrderEscrowDetail(ctx, accountKey, details[idx].OrderSN)
+			if !ok {
+				return
+			}
+			details[idx].EscrowLoaded = true
+			details[idx].EscrowAmount = escrow
+			details[idx].SellerSaleFees = fees
+			details[idx].SellerShippingCost = ship
+			details[idx].SellerDiscountTotal = disc
+		}()
+	}
+	wg.Wait()
 }
 
 func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to time.Time) (domain.SalesMetrics, map[int64]*shopeeItemSales, []domain.DailyVisitsPoint) {
 	out := domain.SalesMetrics{
 		PeriodOrders: max(len(summaries), len(details)),
 		CurrencyID:   "BRL",
+		DataSource:   "live_api",
 	}
 	perItem := make(map[int64]*shopeeItemSales)
 	byDay := make(map[string]int)
@@ -351,13 +411,32 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 		}
 		out.PaidOrders++
 		out.GrossRevenue += o.TotalAmount
+		if o.EscrowLoaded {
+			out.TotalSaleFees += o.SellerSaleFees
+			out.TotalShippingCost += o.SellerShippingCost
+			out.TotalDiscounts += o.SellerDiscountTotal
+		}
 
 		if o.CreateTime > 0 {
 			day := time.Unix(o.CreateTime, 0).UTC().Format("2006-01-02")
 			byDay[day]++
 		}
 
+		itemsGross := 0.0
+		for _, it := range o.ItemList {
+			qty := it.ModelQuantityPurchased
+			if qty <= 0 {
+				qty = 1
+			}
+			price := it.ModelDiscountedPrice
+			if price <= 0 {
+				price = it.ModelOriginalPrice
+			}
+			itemsGross += price * float64(qty)
+		}
+
 		seenInOrder := make(map[int64]bool)
+		itemCount := len(o.ItemList)
 		for _, it := range o.ItemList {
 			qty := it.ModelQuantityPurchased
 			if qty <= 0 {
@@ -380,8 +459,20 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 			if price <= 0 {
 				price = it.ModelOriginalPrice
 			}
+			lineGross := price * float64(qty)
+			share := 0.0
+			if itemsGross > 0 {
+				share = lineGross / itemsGross
+			} else if itemCount > 0 {
+				share = 1.0 / float64(itemCount)
+			}
 			agg.Units += qty
-			agg.Revenue += price * float64(qty)
+			agg.Revenue += lineGross
+			if o.EscrowLoaded {
+				agg.SaleFees += o.SellerSaleFees * share
+				agg.ShippingCost += o.SellerShippingCost * share
+				agg.Discounts += o.SellerDiscountTotal * share
+			}
 		}
 	}
 
@@ -398,8 +489,21 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 	}
 
 	out.GrossRevenue = round2(out.GrossRevenue)
+	out.TotalSaleFees = round2(out.TotalSaleFees)
+	out.TotalShippingCost = round2(out.TotalShippingCost)
+	out.TotalDiscounts = round2(out.TotalDiscounts)
+	out.TotalMarketplaceCosts = round2(out.TotalSaleFees + out.TotalShippingCost + out.TotalDiscounts)
+	out.NetRevenue = round2(out.GrossRevenue - out.TotalMarketplaceCosts)
+	out.ContributionProfit = out.NetRevenue
+	out.NetProfit = out.NetRevenue
 	if out.PaidOrders > 0 {
 		out.AvgTicket = round2(out.GrossRevenue / float64(out.PaidOrders))
+	}
+	if out.GrossRevenue > 0 {
+		out.FeeSharePct = round2(out.TotalSaleFees * 100.0 / out.GrossRevenue)
+		out.MarketplaceCostPct = round2(out.TotalMarketplaceCosts * 100.0 / out.GrossRevenue)
+		out.NetRevenuePct = round2(out.NetRevenue * 100.0 / out.GrossRevenue)
+		out.NetMarginPct = round2(out.NetProfit * 100.0 / out.GrossRevenue)
 	}
 
 	series := make([]domain.DailyVisitsPoint, 0, len(byDay))
@@ -472,6 +576,7 @@ func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, s
 
 	lm := domain.ListingMetric{
 		ID:                idStr,
+		SellerSKU:         strings.TrimSpace(asString(raw["item_sku"])),
 		Title:             firstNonEmpty(asString(raw["item_name"]), "Item #"+idStr),
 		Status:            status,
 		CategoryID:        catIDStr,
@@ -492,11 +597,22 @@ func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, s
 		lm.SoldQuantity = ex.Sale
 		lm.RatingStar = round2(ex.RatingStar)
 		lm.CommentCount = ex.CommentCount
+		lm.ReviewAverage = round2(ex.RatingStar)
+		lm.ReviewCount = ex.CommentCount
 	}
 	if agg, ok := salesByID[itemID]; ok {
 		lm.PeriodOrders = agg.Orders
 		lm.PeriodUnits = agg.Units
 		lm.PeriodRevenue = round2(agg.Revenue)
+		lm.PeriodSaleFees = round2(agg.SaleFees)
+		lm.PeriodShippingCost = round2(agg.ShippingCost)
+		lm.PeriodDiscounts = round2(agg.Discounts)
+		lm.PeriodMarketplaceCosts = round2(agg.SaleFees + agg.ShippingCost + agg.Discounts)
+		lm.PeriodNetRevenue = round2(lm.PeriodRevenue - lm.PeriodMarketplaceCosts)
+		lm.PeriodNetProfit = lm.PeriodNetRevenue
+		if lm.PeriodRevenue > 0 {
+			lm.ProfitMarginPct = round2(lm.PeriodNetProfit * 100.0 / lm.PeriodRevenue)
+		}
 	}
 	if lm.PeriodVisits > 0 && lm.PeriodOrders > 0 {
 		lm.ConversionRatePct = round2(float64(lm.PeriodOrders) * 100.0 / float64(lm.PeriodVisits))
