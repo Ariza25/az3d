@@ -287,3 +287,40 @@ func TestGetPromotionsSalePriceFeeReviewsPostSaleMarketIntel(t *testing.T) {
 		t.Fatalf("unexpected market intel: %+v err=%v", mi, err)
 	}
 }
+
+func TestGetPostSaleSummaryInWindow_FallsBackOnBadRequest(t *testing.T) {
+	claimsCalls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/post-purchase/v1/claims/search":
+			claimsCalls++
+			if r.URL.Query().Get("range") != "" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"bad_request_error","message":"atLeastOneFilterProvided: at least one filter parameter must be provided"}`))
+				return
+			}
+			if r.URL.Query().Get("status") != "opened" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"code":"bad_request_error","message":"status required"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"paging":{"total":0},"data":[]}`))
+		case "/messages/unread":
+			_, _ = w.Write([]byte(`{"user_id": 3624201494, "results": []}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	now := time.Now().UTC()
+	ps, warns := p.getPostSaleSummaryInWindow(context.Background(), "default", "3624201494", now.AddDate(0, 0, -90), now)
+	if len(warns) != 0 {
+		t.Fatalf("expected 0 warnings after claims fallback, got %v", warns)
+	}
+	if claimsCalls != 2 || ps == nil || ps.OpenClaimsCount != 0 {
+		t.Fatalf("expected 2 claims calls (range -> status=opened), got calls=%d ps=%+v", claimsCalls, ps)
+	}
+}

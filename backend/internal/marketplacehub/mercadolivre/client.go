@@ -18,6 +18,7 @@ type APIResponse struct {
 	StatusCode int
 	RawBody    []byte
 	JSON       any
+	RetryAfter string
 }
 
 // doJSON performs an authenticated Mercado Livre REST API call with automatic retry on 401 refresh.
@@ -79,6 +80,7 @@ func (p *Provider) doJSONWithHeaders(ctx context.Context, accountKey, method, pa
 			StatusCode: resp.StatusCode,
 			RawBody:    raw,
 			JSON:       parsed,
+			RetryAfter: resp.Header.Get("Retry-After"),
 		}, nil
 	}
 

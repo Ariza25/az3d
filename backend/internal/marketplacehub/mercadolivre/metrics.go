@@ -180,40 +180,75 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		}
 		visitsRes = res
 	})
+	// Orders + official Billing DRE run in ONE single sequential goroutine so Mercado Livre's
+	// /billing endpoints are NEVER hit in parallel (avoids preventive HTTP 429 rate-limit drops
+	// and lets DRE reuse both /monthly/periods and /group/ML/details rows).
 	runAsync(func() {
-		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, now, 250)
+		const liveOrdersCap = 1000
+		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, now, liveOrdersCap)
+		needBillingOrders := false
 		if e != nil {
 			isForbidden := strings.Contains(e.Error(), "403") || strings.Contains(e.Error(), "PolicyAgent")
 			if isForbidden {
-				// Automatic fallback to Mercado Livre's official Billing Integration API
-				// (/billing/integration/periods/key/{KEY}/group/ML/details), which works with
-				// the "Faturamento de uma venda" (urn:ml:mktp:invoices:/read-only) permission.
-				bOrders, bTotal, bErr := p.SearchOrdersFromBillingPeriods(ctx, accountKey, report.Seller.SiteID, from, now)
-				if bErr == nil {
-					orders = bOrders
-					ordersTotal = bTotal
-					ordersAvailable = true
-					ordersSource = "ml_billing_api"
-					log.Printf("ml_metrics_billing_fallback: seller=%s days=%d orders=%d", userID, days, len(bOrders))
-					addWarn("Pedidos, tarifas e fretes coletados via API de Faturamento do Mercado Livre (/billing), pois /orders/search retornou HTTP 403 (habilite 'Vendas e envios' no DevCenter para dados em tempo real).")
-					return
-				}
-				log.Printf("ml_metrics_billing_fallback_err: seller=%s err=%v", userID, bErr)
+				needBillingOrders = true
+			} else {
+				addWarn("Falha ao consultar pedidos do período: " + e.Error())
 			}
-			warnMsg := "Falha ao consultar pedidos do período: " + e.Error()
-			if isForbidden {
+		} else {
+			orders = list
+			ordersTotal = total
+			ordersAvailable = true
+			ordersSource = "live_api"
+			if total > len(list) {
+				addWarn(fmt.Sprintf("Atenção: o período possui %d pedidos no Mercado Livre, mas apenas os %d mais recentes foram detalhados.", total, len(list)))
+			}
+		}
+
+		// Fetch monthly billing periods ONCE and share across orders fallback + DRE summary.
+		periods, periodsErr := p.fetchBillingMonthlyPeriods(ctx, accountKey)
+		var rowsByPeriod map[string][]billingDetailRow
+
+		if needBillingOrders {
+			bRes, bErr := p.searchOrdersFromBillingPeriodsWithMeta(ctx, accountKey, report.Seller.SiteID, from, now, periods)
+			if bErr == nil {
+				orders = bRes.Orders
+				ordersTotal = len(bRes.Orders)
+				ordersAvailable = true
+				ordersSource = "ml_billing_api"
+				rowsByPeriod = bRes.RowsByPeriod
+				log.Printf("ml_metrics_billing_fallback: seller=%s days=%d orders=%d failed_periods=%v", userID, days, len(bRes.Orders), bRes.FailedPeriods)
+				addWarn("Pedidos, tarifas e fretes coletados via API de Faturamento do Mercado Livre (/billing), pois /orders/search retornou HTTP 403 (habilite 'Vendas e envios' no DevCenter para dados em tempo real).")
+				if len(bRes.FailedPeriods) > 0 {
+					addWarn("Atenção: falha ao carregar detalhes de faturamento do(s) ciclo(s) " + strings.Join(bRes.FailedPeriods, ", ") + " — os totais de pedidos e receita podem estar incompletos.")
+				}
+				if len(bRes.TruncatedPeriods) > 0 {
+					addWarn("Atenção: o(s) ciclo(s) de faturamento " + strings.Join(bRes.TruncatedPeriods, ", ") + " excederam o limite de paginação de detalhes.")
+				}
+			} else {
+				log.Printf("ml_metrics_billing_fallback_err: seller=%s err=%v", userID, bErr)
+				warnMsg := "Falha ao consultar pedidos do período: " + e.Error()
 				if diag := p.DiagnoseAppPermissions(ctx, accountKey, userID); diag != "" {
 					warnMsg += " — Diagnóstico do aplicativo: " + diag
 					log.Printf("ml_metrics_app_diag: seller=%s %s", userID, diag)
 				}
+				addWarn(warnMsg)
 			}
-			addWarn(warnMsg)
+		}
+
+		// Strictly AFTER billing order details finish, build the official DRE summary sequentially.
+		if periodsErr != nil && len(periods) == 0 {
+			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + periodsErr.Error())
 			return
 		}
-		orders = list
-		ordersTotal = total
-		ordersAvailable = true
-		ordersSource = "live_api"
+		bs, partialDRE, bsErr := p.buildBillingSummaryFromPeriods(ctx, accountKey, report.Seller.SiteID, from, now, periods, rowsByPeriod)
+		if bsErr != nil {
+			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + bsErr.Error())
+			return
+		}
+		if len(partialDRE) > 0 {
+			addWarn("Detalhamento de encargos da DRE indisponível para o(s) ciclo(s) " + strings.Join(partialDRE, ", ") + " (exibindo totais consolidados da fatura).")
+		}
+		billingSummary = bs
 	})
 	runAsync(func() {
 		list, total, e := p.SearchSellerQuestions(ctx, accountKey, userID, "UNANSWERED", 50)
@@ -233,14 +268,6 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		answeredQs = list
 	})
 	runAsync(func() {
-		bs, e := p.GetBillingSummary(ctx, accountKey, report.Seller.SiteID, from, now)
-		if e != nil {
-			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + e.Error())
-			return
-		}
-		billingSummary = bs
-	})
-	runAsync(func() {
 		am, im, e := p.GetProductAdsMetrics(ctx, accountKey, report.Seller.SiteID, from, now)
 		if e != nil {
 			addWarn("Falha ao consultar Product Ads (/advertising): " + e.Error())
@@ -258,7 +285,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		promotions = pr
 	})
 	runAsync(func() {
-		ps, warns := p.GetPostSaleSummary(ctx, accountKey, userID)
+		ps, warns := p.getPostSaleSummaryInWindow(ctx, accountKey, userID, from, now)
 		for _, w := range warns {
 			addWarn(w)
 		}

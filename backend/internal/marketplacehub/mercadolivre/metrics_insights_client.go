@@ -54,96 +54,37 @@ type ListingFeeEstimate struct {
 // /billing/integration/monthly/periods + sequential /billing/integration/periods/key/{KEY}/summary/details
 // and /billing/integration/periods/key/{KEY}/documents?limit=1.
 func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID string, from, to time.Time) (*domain.BillingSummaryMetrics, error) {
+	summary, _, err := p.buildBillingSummaryFromPeriods(ctx, accountKey, siteID, from, to, nil, nil)
+	return summary, err
+}
+
+func (p *Provider) buildBillingSummaryFromPeriods(
+	ctx context.Context,
+	accountKey, siteID string,
+	from, to time.Time,
+	prefetched []billingPeriodMeta,
+	rowsByPeriod map[string][]billingDetailRow,
+) (*domain.BillingSummaryMetrics, []string, error) {
 	fromUTC := from.UTC()
 	toUTC := to.UTC()
 
-	type periodMeta struct {
-		Key            string
-		DateFrom       string
-		DateTo         string
-		ExpirationDate string
-		Status         string
-		Amount         float64
-		UnpaidAmount   float64
+	periods := prefetched
+	if len(periods) == 0 {
+		fetched, err := p.fetchBillingMonthlyPeriods(ctx, accountKey)
+		if err != nil {
+			return nil, nil, err
+		}
+		periods = fetched
+	}
+	if len(periods) == 0 {
+		return nil, nil, nil
 	}
 
-	res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0", nil)
-	if err != nil {
-		return nil, err
-	}
-	if res.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, domain.NewUpstreamError(
-			domain.MarketplaceMercadoLivre,
-			res.StatusCode,
-			fmt.Sprintf("Falha ao listar períodos de faturamento ML (%s).", formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
-			res.JSON,
-		)
-	}
-
-	var periodsPayload struct {
-		Results []struct {
-			Key            string  `json:"key"`
-			Amount         float64 `json:"amount"`
-			UnpaidAmount   float64 `json:"unpaid_amount"`
-			ExpirationDate string  `json:"expiration_date"`
-			PeriodStatus   string  `json:"period_status"`
-			Period         struct {
-				DateFrom string `json:"date_from"`
-				DateTo   string `json:"date_to"`
-			} `json:"period"`
-		} `json:"results"`
-	}
-	if err := json.Unmarshal(res.RawBody, &periodsPayload); err != nil {
-		return nil, fmt.Errorf("decode ML billing monthly periods: %w", err)
-	}
-	if len(periodsPayload.Results) == 0 {
-		return nil, nil
-	}
-
-	selected := make([]periodMeta, 0, 4)
-	for _, r := range periodsPayload.Results {
-		if strings.TrimSpace(r.Key) == "" {
-			continue
-		}
-		pFrom, ok1 := parseMLTime(r.Period.DateFrom)
-		pTo, ok2 := parseMLTime(r.Period.DateTo)
-		if ok1 && ok2 {
-			if pTo.Add(24*time.Hour).Before(fromUTC) || pFrom.After(toUTC.Add(24*time.Hour)) {
-				continue
-			}
-		}
-		selected = append(selected, periodMeta{
-			Key:            strings.TrimSpace(r.Key),
-			DateFrom:       strings.TrimSpace(r.Period.DateFrom),
-			DateTo:         strings.TrimSpace(r.Period.DateTo),
-			ExpirationDate: strings.TrimSpace(r.ExpirationDate),
-			Status:         strings.TrimSpace(r.PeriodStatus),
-			Amount:         r.Amount,
-			UnpaidAmount:   r.UnpaidAmount,
-		})
-		if len(selected) >= 4 {
-			break
-		}
-	}
+	selected := selectOverlappingBillingPeriods(periods, fromUTC, toUTC, 6)
 	// If the requested short window falls outside closed dates, still include the latest 2 periods.
 	if len(selected) == 0 {
-		for i := 0; i < len(periodsPayload.Results) && i < 2; i++ {
-			r := periodsPayload.Results[i]
-			if strings.TrimSpace(r.Key) == "" {
-				continue
-			}
-			selected = append(selected, periodMeta{
-				Key:            strings.TrimSpace(r.Key),
-				DateFrom:       strings.TrimSpace(r.Period.DateFrom),
-				DateTo:         strings.TrimSpace(r.Period.DateTo),
-				ExpirationDate: strings.TrimSpace(r.ExpirationDate),
-				Status:         strings.TrimSpace(r.PeriodStatus),
-				Amount:         r.Amount,
-				UnpaidAmount:   r.UnpaidAmount,
-			})
+		for i := 0; i < len(periods) && i < 2; i++ {
+			selected = append(selected, periods[i])
 		}
 	}
 
@@ -151,9 +92,24 @@ func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID str
 		CurrencyID: siteCurrency(siteID),
 		Periods:    make([]domain.BillingPeriodSummary, 0, len(selected)),
 	}
+	var partialPeriods []string
 
-	// Sequential queries per official ML billing guidance (avoid parallel batch on /summary/details).
+	// Sequential queries per official ML billing guidance (never call /summary/details in parallel).
 	for _, pm := range selected {
+		if cached, ok := p.getCachedBillingSummary(accountKey, pm.Key); ok {
+			out.TotalCharges += cached.TotalCharges
+			out.SaleFees += cached.SaleFees
+			out.ShippingCharges += cached.ShippingCharges
+			out.AdsCharges += cached.AdsCharges
+			out.OtherCharges += cached.OtherCharges
+			out.Bonuses += cached.Bonuses
+			out.TotalPaid += cached.TotalPaid
+			out.TotalDebt += cached.TotalDebt
+			out.DocumentsCount += cached.DocumentsCount
+			out.Periods = append(out.Periods, cached)
+			continue
+		}
+
 		periodSummary := domain.BillingPeriodSummary{
 			Key:            pm.Key,
 			DateFrom:       pm.DateFrom,
@@ -164,8 +120,14 @@ func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID str
 			TotalDebt:      round2(pm.UnpaidAmount),
 		}
 
-		sumPath := fmt.Sprintf("/billing/integration/periods/key/%s/summary/details", url.PathEscape(pm.Key))
-		sumRes, sumErr := p.doJSON(ctx, accountKey, http.MethodGet, sumPath, nil)
+		sumPath := fmt.Sprintf("/billing/integration/periods/key/%s/summary/details?group=ML", url.PathEscape(pm.Key))
+		sumRes, sumErr := p.doBillingJSON(ctx, accountKey, sumPath)
+		if sumErr == nil && sumRes != nil && sumRes.StatusCode == http.StatusBadRequest {
+			// Defensive fallback in case ML rejects the group query parameter on /summary/details.
+			sumRes, sumErr = p.doBillingJSON(ctx, accountKey, fmt.Sprintf("/billing/integration/periods/key/%s/summary/details", url.PathEscape(pm.Key)))
+		}
+		summaryOK := false
+		sumPartial206 := sumRes != nil && sumRes.StatusCode == http.StatusPartialContent
 		if sumErr == nil && sumRes != nil && (sumRes.StatusCode == http.StatusOK || sumRes.StatusCode == http.StatusPartialContent) {
 			var detail struct {
 				Period struct {
@@ -209,8 +171,12 @@ func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID str
 				if detail.BillIncludes.TotalAmount > 0 {
 					periodSummary.TotalCharges = round2(detail.BillIncludes.TotalAmount)
 				}
-				periodSummary.TotalPaid = round2(detail.PaymentCollected.TotalCollected)
-				periodSummary.TotalDebt = round2(detail.PaymentCollected.TotalDebt)
+				if detail.PaymentCollected.TotalCollected > 0 {
+					periodSummary.TotalPaid = round2(detail.PaymentCollected.TotalCollected)
+				}
+				if detail.PaymentCollected.TotalDebt > 0 || detail.PaymentCollected.TotalCollected > 0 {
+					periodSummary.TotalDebt = round2(detail.PaymentCollected.TotalDebt)
+				}
 
 				var saleFees, shipCharges, adsCharges, otherCharges, bonuses float64
 				breakdown := make([]domain.BillingChargeGroup, 0, len(detail.BillIncludes.Charges))
@@ -252,18 +218,44 @@ func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID str
 				if periodSummary.TotalCharges == 0 {
 					periodSummary.TotalCharges = round2(saleFees + shipCharges + adsCharges + otherCharges)
 				}
+				if len(detail.BillIncludes.Charges) > 0 || len(detail.BillIncludes.Bonuses) > 0 || detail.BillIncludes.TotalAmount > 0 {
+					summaryOK = true
+				}
+			}
+		}
+
+		// Reconcile breakdown from already-downloaded /group/ML/details rows when /summary/details
+		// returned an error (e.g. 429/403) or empty breakdown for this cycle.
+		if !summaryOK && rowsByPeriod != nil {
+			if detailRows := rowsByPeriod[pm.Key]; len(detailRows) > 0 {
+				reconcileBillingPeriodFromDetails(&periodSummary, detailRows)
+				summaryOK = true
+			}
+		}
+		if !summaryOK && periodSummary.TotalCharges > 0 {
+			partialPeriods = append(partialPeriods, pm.Key)
+		}
+		if periodSummary.TotalPaid == 0 && periodSummary.TotalCharges > 0 && strings.EqualFold(periodSummary.Status, "CLOSED") {
+			if paid := periodSummary.TotalCharges - periodSummary.TotalDebt; paid > 0 {
+				periodSummary.TotalPaid = round2(paid)
 			}
 		}
 
 		// Lightweight document count for this period.
 		docPath := fmt.Sprintf("/billing/integration/periods/key/%s/documents?group=ML&limit=1", url.PathEscape(pm.Key))
-		if docRes, docErr := p.doJSON(ctx, accountKey, http.MethodGet, docPath, nil); docErr == nil && docRes != nil && docRes.StatusCode >= 200 && docRes.StatusCode < 300 {
+		docOK := false
+		if docRes, docErr := p.doBillingJSON(ctx, accountKey, docPath); docErr == nil && docRes != nil && docRes.StatusCode >= 200 && docRes.StatusCode < 300 {
 			var docPayload struct {
 				Total int `json:"total"`
 			}
 			if json.Unmarshal(docRes.RawBody, &docPayload) == nil {
 				periodSummary.DocumentsCount = docPayload.Total
+				docOK = docRes.StatusCode == http.StatusOK
 			}
+		}
+
+		if summaryOK && !sumPartial206 && docOK {
+			p.setCachedBillingSummary(accountKey, pm.Key, pm.Status, periodSummary)
 		}
 
 		out.TotalCharges += periodSummary.TotalCharges
@@ -286,7 +278,79 @@ func (p *Provider) GetBillingSummary(ctx context.Context, accountKey, siteID str
 	out.Bonuses = round2(out.Bonuses)
 	out.TotalPaid = round2(out.TotalPaid)
 	out.TotalDebt = round2(out.TotalDebt)
-	return out, nil
+	return out, partialPeriods, nil
+}
+
+// reconcileBillingPeriodFromDetails populates DRE charge breakdown directly from official
+// /billing/integration/periods/key/{KEY}/group/ML/details rows when /summary/details is unavailable.
+func reconcileBillingPeriodFromDetails(target *domain.BillingPeriodSummary, rows []billingDetailRow) {
+	var saleFees, shipCharges, adsCharges, otherCharges, bonuses float64
+	byGroup := make(map[string]*domain.BillingChargeGroup)
+
+	for _, r := range rows {
+		if strings.EqualFold(strings.TrimSpace(r.ChargeInfo.DebitedFromOperation), "NO") {
+			continue
+		}
+		subType := strings.ToUpper(strings.TrimSpace(r.ChargeInfo.DetailSubType))
+		if subType == "CFONPN" {
+			continue
+		}
+		amt := math.Abs(r.ChargeInfo.DetailAmount)
+		if amt == 0 {
+			continue
+		}
+		detailType := strings.ToUpper(strings.TrimSpace(r.ChargeInfo.DetailType))
+		txDetail := strings.TrimSpace(r.ChargeInfo.TransactionDetail)
+		txLow := strings.ToLower(txDetail)
+		mp := ""
+		if r.MarketplaceInfo != nil {
+			mp = strings.ToUpper(strings.TrimSpace(r.MarketplaceInfo.Marketplace))
+		}
+
+		if detailType == "BONUS" {
+			bonuses += amt
+			continue
+		}
+
+		switch {
+		case subType == "PADS" || subType == "BADS" || subType == "DISPLAY" || strings.Contains(txLow, "publicidade") || strings.Contains(txLow, "product ads"):
+			adsCharges += amt
+		case mp == "SHIPPING" || subType == "CXD" || subType == "CFLX" || subType == "CFL" || subType == "CENV" || strings.Contains(txLow, "envio") || strings.Contains(txLow, "envío") || strings.Contains(txLow, "frete"):
+			shipCharges += amt
+		case subType == "CV" || subType == "CVG" || subType == "CVF" || subType == "CVC" || subType == "CF" || subType == "CCMP" || mp == "CORE" || mp == "ML" || strings.Contains(txLow, "venda") || strings.Contains(txLow, "vender") || strings.Contains(txLow, "venta") || strings.Contains(txLow, "tarifa") || strings.Contains(txLow, "comiss") || strings.Contains(txLow, "custo fixo"):
+			saleFees += amt
+		default:
+			otherCharges += amt
+		}
+
+		grpKey := firstNonEmpty(subType, txDetail, "OUTRO")
+		grp, ok := byGroup[grpKey]
+		if !ok {
+			grp = &domain.BillingChargeGroup{
+				Label: firstNonEmpty(txDetail, subType, "Encargo ML"),
+				Type:  subType,
+			}
+			byGroup[grpKey] = grp
+		}
+		grp.Amount += amt
+	}
+
+	breakdown := make([]domain.BillingChargeGroup, 0, len(byGroup))
+	for _, g := range byGroup {
+		g.Amount = round2(g.Amount)
+		breakdown = append(breakdown, *g)
+	}
+	sort.Slice(breakdown, func(i, j int) bool { return breakdown[i].Amount > breakdown[j].Amount })
+
+	target.SaleFees = round2(saleFees)
+	target.ShippingCharges = round2(shipCharges)
+	target.AdsCharges = round2(adsCharges)
+	target.OtherCharges = round2(otherCharges)
+	target.Bonuses = round2(bonuses)
+	target.ChargeBreakdown = breakdown
+	if target.TotalCharges == 0 {
+		target.TotalCharges = round2(saleFees + shipCharges + adsCharges + otherCharges)
+	}
 }
 
 // GetProductAdsMetrics retrieves Product Ads advertiser, campaign metrics (with summary), and per-item Ads metrics
@@ -801,21 +865,57 @@ func (p *Provider) GetItemReviewsSummary(ctx context.Context, accountKey, itemID
 	return out, nil
 }
 
-// GetPostSaleSummary gathers open/recent claims (/post-purchase/v1/claims/search with required players filters)
+// GetPostSaleSummary gathers open/recent claims (/post-purchase/v1/claims/search with required filters)
 // + reason details (/post-purchase/v1/claims/reasons/{id}) + unread buyer post-sale messages (/messages/unread?role=seller&tag=post_sale).
 func (p *Provider) GetPostSaleSummary(ctx context.Context, accountKey, userID string) (*domain.PostSaleMetrics, []string) {
+	return p.getPostSaleSummaryInWindow(ctx, accountKey, userID, time.Time{}, time.Time{})
+}
+
+func (p *Provider) getPostSaleSummaryInWindow(ctx context.Context, accountKey, userID string, from, to time.Time) (*domain.PostSaleMetrics, []string) {
 	out := &domain.PostSaleMetrics{}
 	var warns []string
 
-	// 1. Claims search (always scoped by players.user_id + players.role=respondent per official ML guidance).
-	qClaims := url.Values{}
-	qClaims.Set("players.user_id", userID)
-	qClaims.Set("players.role", "respondent")
-	qClaims.Set("sort", "date_created:desc")
-	qClaims.Set("limit", "30")
-	qClaims.Set("offset", "0")
+	// 1. Claims search — ML requires at least one concrete filter (e.g. date range or status)
+	// in addition to players.user_id + players.role=respondent; try progressively narrower filters on HTTP 400.
+	const claimsDateLayout = "2006-01-02T15:04:05.000+00:00"
+	var claimQueries []url.Values
+	if !from.IsZero() && !to.IsZero() {
+		qRange := url.Values{}
+		qRange.Set("players.user_id", userID)
+		qRange.Set("players.role", "respondent")
+		qRange.Set("range", fmt.Sprintf("date_created:after:%s,before:%s", from.UTC().Format(claimsDateLayout), to.UTC().Format(claimsDateLayout)))
+		qRange.Set("sort", "date_created:desc")
+		qRange.Set("limit", "30")
+		qRange.Set("offset", "0")
+		claimQueries = append(claimQueries, qRange)
+	}
+	qOpened := url.Values{}
+	qOpened.Set("players.user_id", userID)
+	qOpened.Set("players.role", "respondent")
+	qOpened.Set("status", "opened")
+	qOpened.Set("sort", "date_created:desc")
+	qOpened.Set("limit", "30")
+	qOpened.Set("offset", "0")
+	claimQueries = append(claimQueries, qOpened)
 
-	claimsRes, claimsErr := p.doJSON(ctx, accountKey, http.MethodGet, "/post-purchase/v1/claims/search?"+qClaims.Encode(), nil)
+	qPlayerID := url.Values{}
+	qPlayerID.Set("player_id", userID)
+	qPlayerID.Set("status", "opened")
+	qPlayerID.Set("limit", "30")
+	qPlayerID.Set("offset", "0")
+	claimQueries = append(claimQueries, qPlayerID)
+
+	var claimsRes *APIResponse
+	var claimsErr error
+	for _, q := range claimQueries {
+		claimsRes, claimsErr = p.doJSON(ctx, accountKey, http.MethodGet, "/post-purchase/v1/claims/search?"+q.Encode(), nil)
+		if claimsErr != nil {
+			break
+		}
+		if claimsRes == nil || claimsRes.StatusCode != http.StatusBadRequest {
+			break
+		}
+	}
 	if claimsErr != nil {
 		warns = append(warns, "Falha ao consultar reclamações pós-venda (/post-purchase/v1/claims/search): "+claimsErr.Error())
 	} else if claimsRes != nil && claimsRes.StatusCode >= 200 && claimsRes.StatusCode < 300 {

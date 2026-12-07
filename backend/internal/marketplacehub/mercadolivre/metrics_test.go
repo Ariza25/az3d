@@ -614,3 +614,267 @@ func TestSearchOrdersFromBillingPeriods(t *testing.T) {
 		t.Errorf("unexpected MLB7700551202 agg: %+v", agg)
 	}
 }
+
+func TestSearchOrdersFromBillingPeriods_Retries429AndReconcilesDRE(t *testing.T) {
+	now := time.Now().UTC()
+	sale1 := now.AddDate(0, 0, -5).Format("2006-01-02T15:04:05")
+	sale2 := now.AddDate(0, 0, -40).Format("2006-01-02T15:04:05")
+	sale3 := now.AddDate(0, 0, -75).Format("2006-01-02T15:04:05")
+
+	p1Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	p2Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0).Format("2006-01-02")
+	p3Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -2, 0).Format("2006-01-02")
+
+	attempts := make(map[string]int)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		key := r.URL.Path + "?" + r.URL.RawQuery
+		attempts[key]++
+
+		switch r.URL.Path {
+		case "/billing/integration/monthly/periods":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"key":           p1Key,
+						"amount":        120.00,
+						"unpaid_amount": 20.00,
+						"period_status": "CLOSED",
+						"period": map[string]any{
+							"date_from": now.AddDate(0, 0, -30).Format("2006-01-02"),
+							"date_to":   now.Format("2006-01-02"),
+						},
+					},
+					{
+						"key":           p2Key,
+						"amount":        80.00,
+						"unpaid_amount": 0.00,
+						"period_status": "CLOSED",
+						"period": map[string]any{
+							"date_from": now.AddDate(0, 0, -60).Format("2006-01-02"),
+							"date_to":   now.AddDate(0, 0, -31).Format("2006-01-02"),
+						},
+					},
+					{
+						"key":           p3Key,
+						"amount":        50.00,
+						"unpaid_amount": 0.00,
+						"period_status": "CLOSED",
+						"period": map[string]any{
+							"date_from": now.AddDate(0, 0, -90).Format("2006-01-02"),
+							"date_to":   now.AddDate(0, 0, -61).Format("2006-01-02"),
+						},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p1Key + "/group/ML/details":
+			if r.URL.Query().Get("document_type") == "CREDIT_NOTE" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"last_id": 0, "results": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 1002,
+				"results": []map[string]any{
+					{
+						"charge_info":      map[string]any{"detail_id": 1001, "creation_date_time": sale1, "transaction_detail": "Cobrança por vender", "debited_from_operation": "YES", "detail_amount": 15.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":       []map[string]any{{"order_id": 8001, "sale_date_time": sale1, "transaction_amount": 100.0}},
+						"items_info":       []map[string]any{{"item_id": "MLB1", "item_title": "Item 1", "item_amount": 1, "item_price": 100.0, "order_id": 8001}},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+					{
+						"charge_info":      map[string]any{"detail_id": 1002, "creation_date_time": sale1, "transaction_detail": "Campanhas Product Ads", "debited_from_operation": "YES", "detail_amount": 25.0, "detail_type": "CHARGE", "detail_sub_type": "PADS"},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p2Key + "/group/ML/details":
+			if r.URL.Query().Get("document_type") == "CREDIT_NOTE" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"last_id": 0, "results": []any{}})
+				return
+			}
+			// Simulate transient HTTP 429 on first attempt — retry MUST recover this period!
+			if attempts[key] == 1 {
+				http.Error(w, `{"message":"Too Many Requests"}`, http.StatusTooManyRequests)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 2001,
+				"results": []map[string]any{
+					{
+						"charge_info":      map[string]any{"detail_id": 2001, "creation_date_time": sale2, "transaction_detail": "Cobrança por vender", "debited_from_operation": "YES", "detail_amount": 12.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":       []map[string]any{{"order_id": 8002, "sale_date_time": sale2, "transaction_amount": 80.0}},
+						"items_info":       []map[string]any{{"item_id": "MLB2", "item_title": "Item 2", "item_amount": 1, "item_price": 80.0, "order_id": 8002}},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p3Key + "/group/ML/details":
+			if r.URL.Query().Get("document_type") == "CREDIT_NOTE" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"last_id": 0, "results": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 3001,
+				"results": []map[string]any{
+					{
+						"charge_info":      map[string]any{"detail_id": 3001, "creation_date_time": sale3, "transaction_detail": "Cobrança por Mercado Envios", "debited_from_operation": "YES", "detail_amount": 18.0, "detail_type": "CHARGE", "detail_sub_type": "CXD"},
+						"sales_info":       []map[string]any{{"order_id": 8003, "sale_date_time": sale3, "transaction_amount": 60.0}},
+						"items_info":       []map[string]any{{"item_id": "MLB3", "item_title": "Item 3", "item_amount": 1, "item_price": 60.0, "order_id": 8003}},
+						"marketplace_info": map[string]any{"marketplace": "SHIPPING"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p1Key + "/summary/details",
+			"/billing/integration/periods/key/" + p2Key + "/summary/details",
+			"/billing/integration/periods/key/" + p3Key + "/summary/details":
+			// Simulate /summary/details failing so DRE must reconcile from RowsByPeriod!
+			http.Error(w, `{"message":"Forbidden"}`, http.StatusForbidden)
+		case "/billing/integration/periods/key/" + p1Key + "/documents",
+			"/billing/integration/periods/key/" + p2Key + "/documents",
+			"/billing/integration/periods/key/" + p3Key + "/documents":
+			_ = json.NewEncoder(w).Encode(map[string]any{"total": 2, "results": []any{}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	ctx := context.Background()
+	from := now.AddDate(0, 0, -90)
+
+	periods, err := p.fetchBillingMonthlyPeriods(ctx, "default")
+	if err != nil || len(periods) != 3 {
+		t.Fatalf("expected 3 periods, got len=%d err=%v", len(periods), err)
+	}
+
+	bRes, err := p.searchOrdersFromBillingPeriodsWithMeta(ctx, "default", "MLB", from, now, periods)
+	if err != nil {
+		t.Fatalf("searchOrdersFromBillingPeriodsWithMeta failed: %v", err)
+	}
+	if len(bRes.FailedPeriods) != 0 {
+		t.Fatalf("expected 0 failed periods after 429 retry, got %v", bRes.FailedPeriods)
+	}
+	if len(bRes.Orders) != 3 {
+		t.Fatalf("expected all 3 orders across 90 days after 429 retry, got %d", len(bRes.Orders))
+	}
+
+	summary, partialDRE, err := p.buildBillingSummaryFromPeriods(ctx, "default", "MLB", from, now, periods, bRes.RowsByPeriod)
+	if err != nil {
+		t.Fatalf("buildBillingSummaryFromPeriods failed: %v", err)
+	}
+	if len(partialDRE) != 0 {
+		t.Errorf("expected DRE breakdown to reconcile from RowsByPeriod with 0 partial periods, got %v", partialDRE)
+	}
+	if summary.SaleFees != 27.0 || summary.ShippingCharges != 18.0 || summary.AdsCharges != 25.0 {
+		t.Errorf("unexpected reconciled DRE breakdown: sale=%.2f ship=%.2f ads=%.2f", summary.SaleFees, summary.ShippingCharges, summary.AdsCharges)
+	}
+	if summary.TotalPaid != 230.0 || summary.TotalDebt != 20.0 {
+		t.Errorf("expected CLOSED periods paid=230.00 debt=20.00, got paid=%.2f debt=%.2f", summary.TotalPaid, summary.TotalDebt)
+	}
+	if summary.DocumentsCount != 6 {
+		t.Errorf("expected DocumentsCount=6 across 3 periods, got %d", summary.DocumentsCount)
+	}
+}
+
+func TestFetchBillingPeriodDetails_Retries206PaginatesByTotalAndCachesClosed(t *testing.T) {
+	now := time.Now().UTC()
+	pKey := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	sale1 := now.AddDate(0, 0, -5).Format("2006-01-02T10:00:00")
+	sale2 := now.AddDate(0, 0, -4).Format("2006-01-02T11:00:00")
+	sale3 := now.AddDate(0, 0, -3).Format("2006-01-02T12:00:00")
+
+	var page1Hits int
+	var page2Hits int
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/billing/integration/periods/key/"+pKey+"/group/ML/details" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("from_id") == "0" {
+			page1Hits++
+			// First attempt returns HTTP 206 Partial Content; retry must recover full page 1.
+			if page1Hits == 1 {
+				w.WriteHeader(http.StatusPartialContent)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"last_id": 101,
+					"total":   3,
+					"limit":   2,
+					"results": []map[string]any{
+						{
+							"charge_info": map[string]any{"detail_id": 101, "creation_date_time": sale1, "detail_amount": 5.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+							"sales_info":  []map[string]any{{"order_id": 9101, "sale_date_time": sale1, "transaction_amount": 50.0}},
+						},
+					},
+				})
+				return
+			}
+			// Simulate ML capping response limit to 2 even though client asked for 1000, with total=3.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 102,
+				"total":   3,
+				"limit":   2,
+				"results": []map[string]any{
+					{
+						"charge_info": map[string]any{"detail_id": 101, "creation_date_time": sale1, "detail_amount": 5.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":  []map[string]any{{"order_id": 9101, "sale_date_time": sale1, "transaction_amount": 50.0}},
+					},
+					{
+						"charge_info": map[string]any{"detail_id": 102, "creation_date_time": sale2, "detail_amount": 6.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":  []map[string]any{{"order_id": 9102, "sale_date_time": sale2, "transaction_amount": 60.0}},
+					},
+				},
+			})
+			return
+		}
+		if r.URL.Query().Get("from_id") == "102" {
+			page2Hits++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 103,
+				"total":   3,
+				"limit":   2,
+				"results": []map[string]any{
+					{
+						"charge_info": map[string]any{"detail_id": 103, "creation_date_time": sale3, "detail_amount": 7.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":  []map[string]any{{"order_id": 9103, "sale_date_time": sale3, "transaction_amount": 70.0}},
+					},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	ctx := context.Background()
+
+	rows, truncated, err := p.fetchBillingPeriodDetails(ctx, "default", pKey, "BILL", "CLOSED")
+	if err != nil {
+		t.Fatalf("fetchBillingPeriodDetails failed: %v", err)
+	}
+	if truncated {
+		t.Fatalf("expected truncated=false")
+	}
+	if len(rows) != 3 {
+		t.Fatalf("expected 3 rows across 2 paginated pages after 206 retry, got %d", len(rows))
+	}
+	if page1Hits != 2 || page2Hits != 1 {
+		t.Fatalf("expected page1Hits=2 (206+200) and page2Hits=1, got page1=%d page2=%d", page1Hits, page2Hits)
+	}
+
+	// Second call for the same CLOSED cycle must hit cache with zero additional upstream HTTP calls.
+	rows2, truncated2, err := p.fetchBillingPeriodDetails(ctx, "default", pKey, "BILL", "CLOSED")
+	if err != nil || truncated2 || len(rows2) != 3 {
+		t.Fatalf("cached fetch failed: len=%d truncated=%v err=%v", len(rows2), truncated2, err)
+	}
+	if page1Hits != 2 || page2Hits != 1 {
+		t.Fatalf("expected cache hit with no extra upstream calls, got page1=%d page2=%d", page1Hits, page2Hits)
+	}
+}

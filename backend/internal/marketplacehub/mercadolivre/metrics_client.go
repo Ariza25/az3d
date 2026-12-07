@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -803,12 +804,12 @@ func (p *Provider) EnrichOrdersFinancials(ctx context.Context, accountKey, selle
 		orders[i].SellerDiscountTotal = embTotal
 		if len(embByItem) > 0 {
 			orders[i].SellerDiscountByItem = embByItem
-		} else if orders[i].ID > 0 && len(ordersNeedingDiscounts) < 120 {
+		} else if orders[i].ID > 0 && len(ordersNeedingDiscounts) < 250 {
 			ordersNeedingDiscounts = append(ordersNeedingDiscounts, i)
 		}
 
 		if sid := orders[i].Shipping.ID; sid > 0 {
-			if _, exists := shipmentToOrders[sid]; !exists && len(uniqueShipments) < 150 {
+			if _, exists := shipmentToOrders[sid]; !exists && len(uniqueShipments) < 300 {
 				uniqueShipments = append(uniqueShipments, sid)
 			}
 			shipmentToOrders[sid] = append(shipmentToOrders[sid], i)
@@ -1140,12 +1141,377 @@ type billingDetailRow struct {
 	} `json:"currency_info"`
 }
 
+type billingPeriodMeta struct {
+	Key            string
+	DateFrom       string
+	DateTo         string
+	ExpirationDate string
+	Status         string
+	Amount         float64
+	UnpaidAmount   float64
+}
+
+type billingOrdersFetchResult struct {
+	Orders           []OrderRecord
+	RowsByPeriod     map[string][]billingDetailRow
+	FailedPeriods    []string
+	TruncatedPeriods []string
+}
+
+// Package-level mutex + timestamp ensures Mercado Livre /billing API calls never collide
+// concurrently (ML applies strict preventive HTTP 429 IP rate limiting on /billing endpoints),
+// and lightweight TTL caches follow ML's official recommendation to cache closed billing cycles.
+var (
+	billingRequestMu sync.Mutex
+	lastBillingReqAt time.Time
+
+	billingCacheMu      sync.RWMutex
+	billingPeriodsCache = make(map[string]cachedBillingPeriods)
+	billingDetailsCache = make(map[string]cachedBillingDetails)
+	billingSummaryCache = make(map[string]cachedBillingPeriodSummary)
+)
+
+type cachedBillingPeriods struct {
+	periods   []billingPeriodMeta
+	expiresAt time.Time
+}
+
+type cachedBillingDetails struct {
+	rows      []billingDetailRow
+	expiresAt time.Time
+}
+
+type cachedBillingPeriodSummary struct {
+	summary   domain.BillingPeriodSummary
+	expiresAt time.Time
+}
+
+func billingCacheTTL(periodStatus string) time.Duration {
+	if strings.EqualFold(strings.TrimSpace(periodStatus), "CLOSED") {
+		return 2 * time.Hour
+	}
+	return 3 * time.Minute
+}
+
+func (p *Provider) billingCachePrefix(accountKey string) string {
+	return strings.TrimSpace(p.cfg.APIBaseURL) + "|" + strings.TrimSpace(accountKey)
+}
+
+func (p *Provider) getCachedBillingPeriods(accountKey string) ([]billingPeriodMeta, bool) {
+	key := p.billingCachePrefix(accountKey)
+	billingCacheMu.RLock()
+	entry, ok := billingPeriodsCache[key]
+	billingCacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	cp := make([]billingPeriodMeta, len(entry.periods))
+	copy(cp, entry.periods)
+	return cp, true
+}
+
+func (p *Provider) setCachedBillingPeriods(accountKey string, periods []billingPeriodMeta) {
+	if len(periods) == 0 {
+		return
+	}
+	cp := make([]billingPeriodMeta, len(periods))
+	copy(cp, periods)
+	key := p.billingCachePrefix(accountKey)
+	billingCacheMu.Lock()
+	if len(billingPeriodsCache) > 200 {
+		now := time.Now()
+		for k, v := range billingPeriodsCache {
+			if now.After(v.expiresAt) {
+				delete(billingPeriodsCache, k)
+			}
+		}
+	}
+	billingPeriodsCache[key] = cachedBillingPeriods{
+		periods:   cp,
+		expiresAt: time.Now().Add(10 * time.Minute),
+	}
+	billingCacheMu.Unlock()
+}
+
+func (p *Provider) getCachedBillingDetails(accountKey, periodKey, docType string) ([]billingDetailRow, bool) {
+	key := p.billingCachePrefix(accountKey) + "|" + periodKey + "|" + docType
+	billingCacheMu.RLock()
+	entry, ok := billingDetailsCache[key]
+	billingCacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	cp := make([]billingDetailRow, len(entry.rows))
+	copy(cp, entry.rows)
+	return cp, true
+}
+
+func (p *Provider) setCachedBillingDetails(accountKey, periodKey, docType, periodStatus string, rows []billingDetailRow) {
+	cp := make([]billingDetailRow, len(rows))
+	copy(cp, rows)
+	key := p.billingCachePrefix(accountKey) + "|" + periodKey + "|" + docType
+	billingCacheMu.Lock()
+	if len(billingDetailsCache) > 400 {
+		now := time.Now()
+		for k, v := range billingDetailsCache {
+			if now.After(v.expiresAt) {
+				delete(billingDetailsCache, k)
+			}
+		}
+	}
+	billingDetailsCache[key] = cachedBillingDetails{
+		rows:      cp,
+		expiresAt: time.Now().Add(billingCacheTTL(periodStatus)),
+	}
+	billingCacheMu.Unlock()
+}
+
+func (p *Provider) getCachedBillingSummary(accountKey, periodKey string) (domain.BillingPeriodSummary, bool) {
+	key := p.billingCachePrefix(accountKey) + "|" + periodKey
+	billingCacheMu.RLock()
+	entry, ok := billingSummaryCache[key]
+	billingCacheMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return domain.BillingPeriodSummary{}, false
+	}
+	cp := entry.summary
+	if len(entry.summary.ChargeBreakdown) > 0 {
+		cp.ChargeBreakdown = make([]domain.BillingChargeGroup, len(entry.summary.ChargeBreakdown))
+		copy(cp.ChargeBreakdown, entry.summary.ChargeBreakdown)
+	}
+	return cp, true
+}
+
+func (p *Provider) setCachedBillingSummary(accountKey, periodKey, periodStatus string, summary domain.BillingPeriodSummary) {
+	cp := summary
+	if len(summary.ChargeBreakdown) > 0 {
+		cp.ChargeBreakdown = make([]domain.BillingChargeGroup, len(summary.ChargeBreakdown))
+		copy(cp.ChargeBreakdown, summary.ChargeBreakdown)
+	}
+	key := p.billingCachePrefix(accountKey) + "|" + periodKey
+	billingCacheMu.Lock()
+	if len(billingSummaryCache) > 400 {
+		now := time.Now()
+		for k, v := range billingSummaryCache {
+			if now.After(v.expiresAt) {
+				delete(billingSummaryCache, k)
+			}
+		}
+	}
+	billingSummaryCache[key] = cachedBillingPeriodSummary{
+		summary:   cp,
+		expiresAt: time.Now().Add(billingCacheTTL(periodStatus)),
+	}
+	billingCacheMu.Unlock()
+}
+
+func isLocalTestBaseURL(rawURL string) bool {
+	u := strings.ToLower(strings.TrimSpace(rawURL))
+	return strings.HasPrefix(u, "http://127.0.0.1") ||
+		strings.HasPrefix(u, "http://localhost") ||
+		strings.HasPrefix(u, "http://[::1]")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func parseRetryAfterDelay(raw string, fallback time.Duration) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		d := time.Duration(secs) * time.Second
+		if d > 5*time.Second {
+			return 5 * time.Second
+		}
+		return d
+	}
+	return fallback
+}
+
+// doBillingJSON executes a serialized Mercado Livre /billing request with gentle inter-request
+// pacing and exponential backoff retries on HTTP 429 (Too Many Requests) and 502/503/504.
+func (p *Provider) doBillingJSON(ctx context.Context, accountKey, path string) (*APIResponse, error) {
+	localTest := isLocalTestBaseURL(p.cfg.APIBaseURL)
+	minSpacing := 220 * time.Millisecond
+	backoffs := []time.Duration{650 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}
+	if localTest {
+		minSpacing = 0
+		backoffs = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
+	}
+
+	var lastRes *APIResponse
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		billingRequestMu.Lock()
+		if minSpacing > 0 && !lastBillingReqAt.IsZero() {
+			if wait := minSpacing - time.Since(lastBillingReqAt); wait > 0 {
+				billingRequestMu.Unlock()
+				if err := sleepWithContext(ctx, wait); err != nil {
+					return nil, err
+				}
+				billingRequestMu.Lock()
+			}
+		}
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		lastBillingReqAt = time.Now()
+		billingRequestMu.Unlock()
+
+		if err != nil {
+			lastErr = err
+			if attempt < len(backoffs) {
+				if sleepErr := sleepWithContext(ctx, backoffs[attempt]); sleepErr != nil {
+					return nil, sleepErr
+				}
+				continue
+			}
+			return nil, lastErr
+		}
+		lastRes = res
+		isPartial206 := res.StatusCode == http.StatusPartialContent
+		retryable := res.StatusCode == http.StatusTooManyRequests ||
+			res.StatusCode == http.StatusBadGateway ||
+			res.StatusCode == http.StatusServiceUnavailable ||
+			res.StatusCode == http.StatusGatewayTimeout ||
+			(isPartial206 && attempt < 2)
+		if !retryable || attempt == len(backoffs) {
+			return res, nil
+		}
+		if !localTest {
+			log.Printf("ml_billing_retry: path=%s status=%d attempt=%d", path, res.StatusCode, attempt+1)
+		}
+		delay := backoffs[attempt]
+		if !localTest {
+			delay = parseRetryAfterDelay(res.RetryAfter, delay)
+		}
+		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+			return nil, sleepErr
+		}
+	}
+	return lastRes, lastErr
+}
+
+// fetchBillingMonthlyPeriods fetches official monthly billing periods once via
+// GET /billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0.
+func (p *Provider) fetchBillingMonthlyPeriods(ctx context.Context, accountKey string) ([]billingPeriodMeta, error) {
+	if cached, ok := p.getCachedBillingPeriods(accountKey); ok {
+		return cached, nil
+	}
+	res, err := p.doBillingJSON(ctx, accountKey, "/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0")
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode == http.StatusNotFound {
+		return nil, nil
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return nil, domain.NewUpstreamError(
+			domain.MarketplaceMercadoLivre,
+			res.StatusCode,
+			fmt.Sprintf("Falha ao listar períodos de faturamento ML (%s).", formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
+			res.JSON,
+		)
+	}
+
+	var payload struct {
+		Results []struct {
+			Key            string  `json:"key"`
+			Amount         float64 `json:"amount"`
+			UnpaidAmount   float64 `json:"unpaid_amount"`
+			ExpirationDate string  `json:"expiration_date"`
+			PeriodStatus   string  `json:"period_status"`
+			Period         struct {
+				DateFrom string `json:"date_from"`
+				DateTo   string `json:"date_to"`
+			} `json:"period"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+		return nil, fmt.Errorf("decode ML billing monthly periods: %w", err)
+	}
+
+	out := make([]billingPeriodMeta, 0, len(payload.Results))
+	for _, r := range payload.Results {
+		key := strings.TrimSpace(r.Key)
+		if key == "" {
+			continue
+		}
+		out = append(out, billingPeriodMeta{
+			Key:            key,
+			DateFrom:       strings.TrimSpace(r.Period.DateFrom),
+			DateTo:         strings.TrimSpace(r.Period.DateTo),
+			ExpirationDate: strings.TrimSpace(r.ExpirationDate),
+			Status:         strings.TrimSpace(r.PeriodStatus),
+			Amount:         r.Amount,
+			UnpaidAmount:   r.UnpaidAmount,
+		})
+	}
+	if res.StatusCode == http.StatusOK && len(out) > 0 {
+		p.setCachedBillingPeriods(accountKey, out)
+	}
+	return out, nil
+}
+
+func selectOverlappingBillingPeriods(all []billingPeriodMeta, fromUTC, toUTC time.Time, maxPeriods int) []billingPeriodMeta {
+	selected := make([]billingPeriodMeta, 0, len(all))
+	for _, per := range all {
+		if strings.TrimSpace(per.Key) == "" {
+			continue
+		}
+		pFrom, ok1 := parseMLTime(per.DateFrom)
+		pTo, ok2 := parseMLTime(per.DateTo)
+		if ok1 && ok2 {
+			// Add 24h buffer on DateTo because DateTo is YYYY-MM-DD (inclusive day).
+			if pTo.Add(24*time.Hour).Before(fromUTC) || pFrom.After(toUTC.Add(24*time.Hour)) {
+				continue
+			}
+		}
+		selected = append(selected, per)
+		if maxPeriods > 0 && len(selected) >= maxPeriods {
+			break
+		}
+	}
+	return selected
+}
+
 // SearchOrdersFromBillingPeriods reconstructs period orders, per-item quantities/revenues,
 // ML sale fees (CV), and seller shipping costs (CXD/SHIPPING) from Mercado Livre's official
 // Billing Integration API (/billing/integration/periods/key/{key}/group/ML/details).
 // Used automatically as a fallback when /orders/search returns HTTP 403 PolicyAgent while
 // the app has "Faturamento de uma venda" (urn:ml:mktp:invoices:/read-only) enabled.
 func (p *Provider) SearchOrdersFromBillingPeriods(ctx context.Context, accountKey, siteID string, from, to time.Time) ([]OrderRecord, int, error) {
+	res, err := p.searchOrdersFromBillingPeriodsWithMeta(ctx, accountKey, siteID, from, to, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	return res.Orders, len(res.Orders), nil
+}
+
+func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
+	ctx context.Context,
+	accountKey, siteID string,
+	from, to time.Time,
+	prefetched []billingPeriodMeta,
+) (billingOrdersFetchResult, error) {
+	out := billingOrdersFetchResult{
+		RowsByPeriod: make(map[string][]billingDetailRow),
+	}
 	if strings.TrimSpace(siteID) == "" {
 		siteID = "MLB"
 	}
@@ -1153,13 +1519,24 @@ func (p *Provider) SearchOrdersFromBillingPeriods(ctx context.Context, accountKe
 	toUTC := to.UTC()
 
 	// 1. Discover official billing period keys overlapping [fromUTC, toUTC].
-	periodKeys := p.resolveBillingPeriodKeys(ctx, accountKey, fromUTC, toUTC)
+	periods := prefetched
+	if len(periods) == 0 {
+		if fetched, err := p.fetchBillingMonthlyPeriods(ctx, accountKey); err == nil {
+			periods = fetched
+		}
+	}
+	periodKeys, optionalKeys := resolveBillingPeriodKeysFromMeta(periods, fromUTC, toUTC)
 	if len(periodKeys) == 0 {
-		return nil, 0, fmt.Errorf("nenhum período de faturamento disponível no Mercado Livre")
+		return out, fmt.Errorf("nenhum período de faturamento disponível no Mercado Livre")
 	}
 
-	// 2. Fetch BILL details (and optional CREDIT_NOTE bonified charge IDs) sequentially per period
-	// using ML's recommended from_id pagination (limit=1000, sort_by=ID, order_by=ASC).
+	periodStatusByKey := make(map[string]string, len(periods))
+	for _, pm := range periods {
+		periodStatusByKey[pm.Key] = pm.Status
+	}
+
+	// 2. Fetch BILL details (and optional CREDIT_NOTE bonified charge IDs) strictly sequentially
+	// per period using ML's recommended from_id pagination + 429/206 retry/backoff + CLOSED cache.
 	var allRows []billingDetailRow
 	bonifiedDetailIDs := make(map[int64]bool)
 	seenDetailIDs := make(map[int64]bool)
@@ -1167,32 +1544,64 @@ func (p *Provider) SearchOrdersFromBillingPeriods(ctx context.Context, accountKe
 	succeededPeriods := 0
 
 	for _, key := range periodKeys {
-		rows, err := p.fetchBillingPeriodDetails(ctx, accountKey, key, "BILL")
+		isOptional := optionalKeys[key]
+		periodStatus := periodStatusByKey[key]
+		rows, truncated, err := p.fetchBillingPeriodDetails(ctx, accountKey, key, "BILL", periodStatus)
 		if err != nil {
+			if isOptional {
+				continue
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
+			out.FailedPeriods = append(out.FailedPeriods, key)
 			continue
 		}
-		succeededPeriods++
+		if truncated {
+			out.TruncatedPeriods = append(out.TruncatedPeriods, key)
+		}
+		if !isOptional || len(rows) > 0 {
+			succeededPeriods++
+		}
+		periodSeen := make(map[int64]bool, len(rows))
 		for _, r := range rows {
 			if r.ChargeInfo.DetailID > 0 {
+				if !periodSeen[r.ChargeInfo.DetailID] {
+					periodSeen[r.ChargeInfo.DetailID] = true
+					out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+				}
 				if seenDetailIDs[r.ChargeInfo.DetailID] {
 					continue
 				}
 				seenDetailIDs[r.ChargeInfo.DetailID] = true
+			} else {
+				out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
 			}
 			allRows = append(allRows, r)
 		}
 
+		// Skip CREDIT_NOTE call on empty optional open-cycle probes to save billing quota.
+		if isOptional && len(rows) == 0 {
+			continue
+		}
+
 		// Best-effort fetch of credit notes to identify charges refunded/canceled on credit notes.
-		if cnRows, cnErr := p.fetchBillingPeriodDetails(ctx, accountKey, key, "CREDIT_NOTE"); cnErr == nil {
+		if cnRows, _, cnErr := p.fetchBillingPeriodDetails(ctx, accountKey, key, "CREDIT_NOTE", periodStatus); cnErr == nil {
 			for _, r := range cnRows {
 				if bonID := int64Val(r.ChargeInfo.ChargeBonifiedID); bonID > 0 {
 					bonifiedDetailIDs[bonID] = true
 				}
-				if r.ChargeInfo.DetailID > 0 && !seenDetailIDs[r.ChargeInfo.DetailID] {
-					seenDetailIDs[r.ChargeInfo.DetailID] = true
+				if r.ChargeInfo.DetailID > 0 {
+					if !periodSeen[r.ChargeInfo.DetailID] {
+						periodSeen[r.ChargeInfo.DetailID] = true
+						out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+					}
+					if !seenDetailIDs[r.ChargeInfo.DetailID] {
+						seenDetailIDs[r.ChargeInfo.DetailID] = true
+						allRows = append(allRows, r)
+					}
+				} else {
+					out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
 					allRows = append(allRows, r)
 				}
 			}
@@ -1200,115 +1609,167 @@ func (p *Provider) SearchOrdersFromBillingPeriods(ctx context.Context, accountKe
 	}
 
 	if succeededPeriods == 0 && firstErr != nil {
-		return nil, 0, firstErr
+		return out, firstErr
 	}
 
-	orders := aggregateBillingDetailsToOrders(allRows, bonifiedDetailIDs, siteID, fromUTC, toUTC)
-	return orders, len(orders), nil
+	out.Orders = aggregateBillingDetailsToOrders(allRows, bonifiedDetailIDs, siteID, fromUTC, toUTC)
+	return out, nil
 }
 
-func (p *Provider) resolveBillingPeriodKeys(ctx context.Context, accountKey string, fromUTC, toUTC time.Time) []string {
+func resolveBillingPeriodKeysFromMeta(periods []billingPeriodMeta, fromUTC, toUTC time.Time) ([]string, map[string]bool) {
 	var keys []string
 	seen := make(map[string]bool)
-	addKey := func(k string) {
+	optionalKeys := make(map[string]bool)
+	addKey := func(k string, optional bool) {
 		k = strings.TrimSpace(k)
 		if k == "" || seen[k] {
 			return
 		}
 		seen[k] = true
+		if optional {
+			optionalKeys[k] = true
+		}
 		keys = append(keys, k)
 	}
 
-	res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0", nil)
-	if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
-		var payload struct {
-			Results []struct {
-				Key    string `json:"key"`
-				Period struct {
-					DateFrom string `json:"date_from"`
-					DateTo   string `json:"date_to"`
-				} `json:"period"`
-			} `json:"results"`
+	overlapping := selectOverlappingBillingPeriods(periods, fromUTC, toUTC, 0)
+	var latestEnd time.Time
+	var latestKeyTime time.Time
+	for _, per := range overlapping {
+		addKey(per.Key, false)
+		if pTo, ok := parseMLTime(per.DateTo); ok && pTo.After(latestEnd) {
+			latestEnd = pTo
 		}
-		if json.Unmarshal(res.RawBody, &payload) == nil && len(payload.Results) > 0 {
-			for _, per := range payload.Results {
-				if per.Key == "" {
-					continue
-				}
-				pFrom, ok1 := parseMLTime(per.Period.DateFrom)
-				pTo, ok2 := parseMLTime(per.Period.DateTo)
-				if ok1 && ok2 {
-					// Add 24h buffer on DateTo because DateTo is YYYY-MM-DD (inclusive day).
-					if pTo.Add(24*time.Hour).Before(fromUTC) || pFrom.After(toUTC.Add(24*time.Hour)) {
-						continue
-					}
-				}
-				addKey(per.Key)
-			}
+		if kTime, ok := parseMLTime(per.Key); ok && kTime.After(latestKeyTime) {
+			latestKeyTime = kTime
 		}
 	}
 
-	// Fallback / complement: construct YYYY-MM-01 keys from fromUTC through toUTC + 1 month
-	// (ML billing periods typically run from the 19th to the 18th of the following month).
+	// If the latest official billing cycle already closed before today (e.g., closed on the 6th
+	// and today is the 7th), optionally probe the next monthly cycle key for any new sales today.
+	if len(overlapping) > 0 && !latestEnd.IsZero() && !latestKeyTime.IsZero() {
+		todayFloor := time.Date(toUTC.Year(), toUTC.Month(), toUTC.Day(), 0, 0, 0, 0, time.UTC)
+		if latestEnd.Before(todayFloor) {
+			nextKey := time.Date(latestKeyTime.Year(), latestKeyTime.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0).Format("2006-01-02")
+			addKey(nextKey, true)
+		}
+	}
+
+	// Fallback when /monthly/periods returned nothing: construct YYYY-MM-01 keys from fromUTC through toUTC + 1 month.
 	if len(keys) == 0 {
 		cur := time.Date(fromUTC.Year(), fromUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
 		end := time.Date(toUTC.Year(), toUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
 		for !cur.After(end) && len(keys) < 7 {
-			addKey(cur.Format("2006-01-02"))
+			addKey(cur.Format("2006-01-02"), false)
 			cur = cur.AddDate(0, 1, 0)
 		}
 	}
-	return keys
+	return keys, optionalKeys
 }
 
-func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, periodKey, docType string) ([]billingDetailRow, error) {
+func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, periodKey, docType, periodStatus string) ([]billingDetailRow, bool, error) {
+	if cached, ok := p.getCachedBillingDetails(accountKey, periodKey, docType); ok {
+		return cached, false, nil
+	}
+
 	const pageLimit = 1000
-	const maxPages = 5
+	const maxPages = 10
 	var out []billingDetailRow
 	var fromID int64
+	useOffset := false
+	offset := 0
+	truncated := false
+	partial206 := false
+	lastTotal := 0
+	pagesFetched := 0
 
 	for pageNum := 0; pageNum < maxPages; pageNum++ {
 		q := url.Values{}
 		q.Set("document_type", docType)
 		q.Set("limit", strconv.Itoa(pageLimit))
-		q.Set("from_id", strconv.FormatInt(fromID, 10))
+		if useOffset {
+			q.Set("offset", strconv.Itoa(offset))
+		} else {
+			q.Set("from_id", strconv.FormatInt(fromID, 10))
+		}
 		q.Set("sort_by", "ID")
 		q.Set("order_by", "ASC")
 
 		path := fmt.Sprintf("/billing/integration/periods/key/%s/group/ML/details?%s", url.PathEscape(periodKey), q.Encode())
-		res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		res, err := p.doBillingJSON(ctx, accountKey, path)
 		if err != nil {
-			return out, err
+			return out, truncated, err
 		}
 		if res.StatusCode == http.StatusNotFound {
-			return out, nil
+			if strings.EqualFold(strings.TrimSpace(periodStatus), "CLOSED") {
+				p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, nil)
+			}
+			return out, false, nil
 		}
 		if res.StatusCode < 200 || res.StatusCode >= 300 {
-			return out, domain.NewUpstreamError(
+			return out, truncated, domain.NewUpstreamError(
 				domain.MarketplaceMercadoLivre,
 				res.StatusCode,
 				fmt.Sprintf("Falha ao consultar detalhes de faturamento (%s / %s — %s).", periodKey, docType, formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
 				res.JSON,
 			)
 		}
+		if res.StatusCode == http.StatusPartialContent {
+			partial206 = true
+		}
 
 		var payload struct {
 			LastID  int64              `json:"last_id"`
+			Total   int                `json:"total"`
+			Limit   int                `json:"limit"`
 			Results []billingDetailRow `json:"results"`
 		}
 		if err := json.Unmarshal(res.RawBody, &payload); err != nil {
-			return out, fmt.Errorf("decode ML billing details (%s): %w", periodKey, err)
+			return out, truncated, fmt.Errorf("decode ML billing details (%s): %w", periodKey, err)
+		}
+		pagesFetched++
+		if payload.Total > lastTotal {
+			lastTotal = payload.Total
 		}
 		if len(payload.Results) == 0 {
 			break
 		}
 		out = append(out, payload.Results...)
-		if len(payload.Results) < pageLimit || payload.LastID <= 0 || payload.LastID == fromID {
+
+		// Stop immediately when ML tells us total count and we already collected every row.
+		if payload.Total > 0 && len(out) >= payload.Total {
 			break
 		}
-		fromID = payload.LastID
+		effectiveLimit := pageLimit
+		if payload.Limit > 0 && payload.Limit < effectiveLimit {
+			effectiveLimit = payload.Limit
+		}
+		moreByTotal := payload.Total > 0 && len(out) < payload.Total
+		moreByFullPage := payload.Total == 0 && len(payload.Results) >= effectiveLimit
+		if !moreByTotal && !moreByFullPage {
+			break
+		}
+		if pageNum == maxPages-1 {
+			truncated = true
+			break
+		}
+		if !useOffset && payload.LastID > 0 && payload.LastID != fromID {
+			fromID = payload.LastID
+		} else if moreByTotal && len(out) < 10000 {
+			useOffset = true
+			offset = len(out)
+		} else {
+			break
+		}
 	}
-	return out, nil
+	if !isLocalTestBaseURL(p.cfg.APIBaseURL) {
+		log.Printf("ml_billing_details: period=%s doc=%s status=%s rows=%d total=%d pages=%d truncated=%v partial206=%v",
+			periodKey, docType, periodStatus, len(out), lastTotal, pagesFetched, truncated, partial206)
+	}
+	if !truncated && !partial206 {
+		p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, out)
+	}
+	return out, truncated, nil
 }
 
 func int64Val(v any) int64 {
