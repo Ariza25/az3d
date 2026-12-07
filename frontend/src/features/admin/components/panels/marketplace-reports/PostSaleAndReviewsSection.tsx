@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
+  CornerDownRight,
   MailWarning,
   MessageCircleQuestion,
+  MessageSquareText,
   ShieldAlert,
   Star,
 } from 'lucide-react';
@@ -40,6 +42,8 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   questions,
   postSale,
 }) => {
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'with_text' | 'low_rating'>('all');
+
   const openClaims = postSale?.open_claims_count || 0;
   const recentClaims = postSale?.recent_claims_count || 0;
   const unreadMsgs = postSale?.unread_messages_count || 0;
@@ -47,6 +51,25 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   const avgRating = postSale?.avg_store_rating || 0;
   const totalReviews = postSale?.total_reviews_count || 0;
   const reviewedItems = postSale?.reviewed_items_count || 0;
+
+  const allReviews = postSale?.recent_reviews || [];
+  const withTextCount = useMemo(
+    () => allReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim())).length,
+    [allReviews]
+  );
+  const lowRatingCount = useMemo(
+    () => allReviews.filter((r) => r.rate > 0 && r.rate <= 3).length,
+    [allReviews]
+  );
+  const filteredReviews = useMemo(() => {
+    if (reviewFilter === 'with_text') {
+      return allReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim()));
+    }
+    if (reviewFilter === 'low_rating') {
+      return allReviews.filter((r) => r.rate > 0 && r.rate <= 3);
+    }
+    return allReviews;
+  }, [allReviews, reviewFilter]);
 
   return (
     <div className="space-y-6">
@@ -293,47 +316,159 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
             <Star className="h-4 w-4 fill-amber-400 text-amber-500" aria-hidden="true" />
-            Opiniões Recentes dos Compradores ({postSale?.recent_reviews?.length || 0})
+            Avaliações e Comentários dos Compradores ({allReviews.length})
           </h3>
-          {totalReviews > 0 && (
-            <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
-              Nota média geral: {avgRating.toFixed(2)} ★ ({totalReviews} avaliações)
-            </span>
-          )}
+          <div className="flex flex-wrap items-center gap-2">
+            {totalReviews > 0 && (
+              <span className="text-xs font-bold text-amber-700 dark:text-amber-300">
+                Nota média geral: {avgRating.toFixed(2)} ★ ({totalReviews} avaliações · {withTextCount} com comentário)
+              </span>
+            )}
+          </div>
         </div>
 
-        {postSale?.recent_reviews && postSale.recent_reviews.length > 0 ? (
+        {allReviews.length > 0 && (
+          <div className="mb-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar avaliações">
+            {(
+              [
+                { id: 'all', label: `Todas (${allReviews.length})` },
+                { id: 'with_text', label: `Com comentário (${withTextCount})` },
+                { id: 'low_rating', label: `Atenção ≤3★ (${lowRatingCount})` },
+              ] as const
+            ).map((opt) => {
+              const active = reviewFilter === opt.id;
+              return (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => setReviewFilter(opt.id)}
+                  className={`min-h-[28px] rounded-lg border px-2.5 py-1 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 ${
+                    active
+                      ? 'border-cyan-600 bg-cyan-600 text-white dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-slate-300 dark:hover:bg-chumbo-800'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {filteredReviews.length > 0 ? (
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            {postSale.recent_reviews.map((rev, idx) => (
-              <article
-                key={`${rev.item_id}-${idx}`}
-                className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 text-xs dark:border-chumbo-800 dark:bg-chumbo-950/60"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-0.5 text-amber-500" aria-label={`Nota ${rev.rate} de 5`}>
-                    {Array.from({ length: 5 }).map((_, starIdx) => (
-                      <Star
-                        key={starIdx}
-                        className={`h-3.5 w-3.5 ${
-                          starIdx < rev.rate ? 'fill-amber-400 text-amber-500' : 'text-slate-300 dark:text-chumbo-700'
-                        }`}
-                        aria-hidden="true"
-                      />
-                    ))}
+            {filteredReviews.map((rev, idx) => {
+              const hasWrittenText = Boolean(rev.title?.trim() || rev.content?.trim());
+              return (
+                <article
+                  key={`${rev.channel || 'ch'}-${rev.item_id}-${rev.order_id || idx}-${idx}`}
+                  className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-xs dark:border-chumbo-800 dark:bg-chumbo-950/60"
+                >
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="flex items-center gap-0.5 text-amber-500" aria-label={`Nota ${rev.rate} de 5`}>
+                          {Array.from({ length: 5 }).map((_, starIdx) => (
+                            <Star
+                              key={starIdx}
+                              className={`h-3.5 w-3.5 ${
+                                starIdx < rev.rate ? 'fill-amber-400 text-amber-500' : 'text-slate-300 dark:text-chumbo-700'
+                              }`}
+                              aria-hidden="true"
+                            />
+                          ))}
+                          <span className="ml-1 font-mono text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                            {rev.rate}/5
+                          </span>
+                        </div>
+                        {rev.channel === 'shopee' && (
+                          <span className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-extrabold text-orange-800 dark:bg-orange-500/20 dark:text-orange-300">
+                            Shopee
+                          </span>
+                        )}
+                        {rev.channel === 'mercadolivre' && (
+                          <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
+                            ML
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[10px] text-slate-400">{formatDateBR(rev.date_created)}</span>
+                    </div>
+
+                    {(rev.buyer_name || rev.variation || rev.order_id) && (
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                        {rev.buyer_name && (
+                          <span>
+                            Comprador: <strong className="text-slate-700 dark:text-slate-200">{rev.buyer_name}</strong>
+                          </span>
+                        )}
+                        {rev.variation && <span>Variação: {rev.variation}</span>}
+                        {rev.order_id && <span className="font-mono">Pedido #{rev.order_id}</span>}
+                      </div>
+                    )}
+
+                    {rev.title && (
+                      <h4 className="mt-2 font-extrabold text-slate-900 dark:text-white">{rev.title}</h4>
+                    )}
+
+                    {rev.content ? (
+                      <p className="mt-1.5 whitespace-pre-line leading-relaxed text-slate-700 dark:text-slate-200">
+                        “{rev.content}”
+                      </p>
+                    ) : !hasWrittenText ? (
+                      <p className="mt-1.5 flex items-center gap-1 italic text-[11px] text-slate-400 dark:text-slate-500">
+                        <MessageSquareText className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        Comprador enviou apenas nota ({rev.rate}★), sem comentário escrito.
+                      </p>
+                    ) : null}
+
+                    {rev.media_urls && rev.media_urls.length > 0 && (
+                      <div className="mt-2.5 flex flex-wrap gap-1.5">
+                        {rev.media_urls.map((imgUrl, imgIdx) => (
+                          <a
+                            key={`${imgUrl}-${imgIdx}`}
+                            href={imgUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="overflow-hidden rounded-lg border border-slate-200 transition hover:border-cyan-500 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:border-chumbo-700 dark:hover:border-laser-400"
+                          >
+                            <img
+                              src={imgUrl}
+                              alt={`Foto enviada pelo comprador em ${rev.item_title || rev.item_id} (${imgIdx + 1})`}
+                              width={56}
+                              height={56}
+                              loading="lazy"
+                              className="h-14 w-14 object-cover"
+                            />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+
+                    {rev.seller_reply && (
+                      <div className="mt-2.5 rounded-lg border border-cyan-200/80 bg-cyan-50/70 p-2 text-[11px] text-cyan-950 dark:border-laser-500/25 dark:bg-laser-500/10 dark:text-laser-200">
+                        <div className="flex items-center gap-1 font-bold text-cyan-800 dark:text-laser-300">
+                          <CornerDownRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          <span>Resposta da loja</span>
+                        </div>
+                        <p className="mt-0.5 whitespace-pre-line">{rev.seller_reply}</p>
+                      </div>
+                    )}
                   </div>
-                  <span className="font-mono text-[10px] text-slate-400">{formatDateBR(rev.date_created)}</span>
-                </div>
-                {rev.title && (
-                  <h4 className="mt-1.5 font-extrabold text-slate-900 dark:text-white">{rev.title}</h4>
-                )}
-                {rev.content && (
-                  <p className="mt-1 text-slate-600 dark:text-slate-300">{rev.content}</p>
-                )}
-                <div className="mt-2 truncate text-[10px] text-slate-400">
-                  Anúncio: <strong className="text-slate-600 dark:text-slate-300">{rev.item_title || rev.item_id}</strong> ({rev.item_id})
-                </div>
-              </article>
-            ))}
+
+                  <div className="mt-2.5 truncate border-t border-slate-200/70 pt-2 text-[10px] text-slate-400 dark:border-chumbo-800">
+                    Anúncio:{' '}
+                    <strong className="text-slate-600 dark:text-slate-300">{rev.item_title || rev.item_id}</strong> (
+                    {rev.item_id})
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : allReviews.length > 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4 text-xs text-slate-500 dark:border-chumbo-700 dark:bg-chumbo-950/40 dark:text-slate-400">
+            Nenhuma avaliação corresponde ao filtro selecionado.
           </div>
         ) : (
           <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-4 text-xs text-slate-500 dark:border-chumbo-700 dark:bg-chumbo-950/40 dark:text-slate-400">

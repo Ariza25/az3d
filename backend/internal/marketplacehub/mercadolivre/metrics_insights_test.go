@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"az3d-backend/internal/marketplacehub/domain"
 )
 
 func TestGetBillingSummary(t *testing.T) {
@@ -220,7 +222,14 @@ func TestGetPromotionsSalePriceFeeReviewsPostSaleMarketIntel(t *testing.T) {
 				"paging": {"total": 14},
 				"rating_average": 4.86,
 				"reviews": [
-					{"rate": 5, "title": "Acabamento top", "content": "Impressão 3D impecável!", "date_created": "2026-12-01T10:00:00Z"}
+					{
+						"rate": 5,
+						"title": "Acabamento top",
+						"content": "Impressão 3D impecável!",
+						"date_created": "2026-12-01T10:00:00Z",
+						"attributes_variation": [{"attribute_name": "Cor", "value_name": "Preto"}],
+						"media": [{"type": "photo", "variations": [{"size": "800x800", "url": "https://http2.mlstatic.com/review-1.jpg"}]}]
+					}
 				]
 			}`))
 		case r.URL.Path == "/post-purchase/v1/claims/search":
@@ -269,9 +278,12 @@ func TestGetPromotionsSalePriceFeeReviewsPostSaleMarketIntel(t *testing.T) {
 		t.Fatalf("unexpected fee estimate: %+v err=%v", fee, err)
 	}
 
-	rev, err := p.GetItemReviewsSummary(ctx, "default", "MLB5133590971", "Suporte")
+	rev, err := p.GetItemReviewsSummaryWithCatalog(ctx, "default", "MLB5133590971", "Suporte", "MLB998877")
 	if err != nil || rev == nil || rev.TotalReviews != 14 || rev.RatingAverage != 4.86 || len(rev.RecentReviews) != 1 {
 		t.Fatalf("unexpected reviews: %+v err=%v", rev, err)
+	}
+	if rev.RecentReviews[0].Variation != "Cor: Preto" || len(rev.RecentReviews[0].MediaURLs) != 1 || rev.RecentReviews[0].Channel != domain.MarketplaceMercadoLivre {
+		t.Fatalf("unexpected enriched review: %+v", rev.RecentReviews[0])
 	}
 
 	ps, warns := p.GetPostSaleSummary(ctx, "default", "3624201494")

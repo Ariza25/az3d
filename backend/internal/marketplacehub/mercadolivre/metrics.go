@@ -330,7 +330,6 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	itemMetrics := make([]domain.ListingMetric, 0, len(rawItems))
 	titleByID := make(map[string]string, len(rawItems))
-	catFreq := make(map[string]int)
 	for _, raw := range rawItems {
 		lm := parseListingMetric(raw, unhealthySet, warningSet, missingGTINSet, itemSalesMap)
 		if lm.ID == "" {
@@ -344,43 +343,15 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 			lm.AdACOS = snap.ACOS
 			lm.AdStatus = snap.Status
 		}
-		if lm.CategoryID != "" {
-			catFreq[lm.CategoryID]++
-		}
 		titleByID[lm.ID] = lm.Title
 		itemMetrics = append(itemMetrics, lm)
 	}
 
 	report.Questions = buildQuestionsMetrics(unansweredQs, unansweredTot, answeredQs, titleByID, now)
 
-	// Identify dominant category for Market Intelligence (Trends + Top 20 Best Sellers).
-	primaryCatID := ""
-	primaryCatShare := 0
-	for cid, cnt := range catFreq {
-		if cnt > primaryCatShare || (cnt == primaryCatShare && cid < primaryCatID) {
-			primaryCatID = cid
-			primaryCatShare = cnt
-		}
-	}
-
 	// 5. Enrich analyzed items concurrently (bounded to 8 workers) with visits, /performance,
-	// /purchase_experience, /sale_price, /listing_prices (cached), and /reviews/item,
-	// while also fetching Category Market Intelligence concurrently.
-	var marketIntel *domain.MarketIntelligenceMetrics
-	var intelWG sync.WaitGroup
-	intelWG.Add(1)
-	go func() {
-		defer intelWG.Done()
-		mi, miErr := p.GetCategoryMarketIntel(ctx, accountKey, report.Seller.SiteID, primaryCatID, primaryCatShare)
-		if miErr != nil {
-			addWarn("Falha ao consultar inteligência de mercado (tendências/mais vendidos): " + miErr.Error())
-			return
-		}
-		marketIntel = mi
-	}()
-
+	// /purchase_experience, /sale_price, /listing_prices (cached), and /reviews/item.
 	recentReviews := enrichListings(ctx, p, accountKey, report.Seller.SiteID, itemMetrics, from, now, addWarn)
-	intelWG.Wait()
 
 	// Recompute per-item conversion rate, estimated net, promo counters, review aggregates, and attention flags.
 	discountedItemsCount := 0
@@ -425,13 +396,12 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		sort.Slice(recentReviews, func(i, j int) bool {
 			return recentReviews[i].DateCreated > recentReviews[j].DateCreated
 		})
-		if len(recentReviews) > 12 {
-			recentReviews = recentReviews[:12]
+		if len(recentReviews) > 40 {
+			recentReviews = recentReviews[:40]
 		}
 		postSale.RecentReviews = recentReviews
 		report.PostSale = postSale
 	}
-	report.MarketIntel = marketIntel
 
 	// Reflect Product Ads spend on Sales summary & TACOS.
 	if adsMetrics != nil && adsMetrics.TotalSpend > 0 {
@@ -555,8 +525,8 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 				}
 			}
 
-			// Product buyer reviews (/reviews/item/{id}?limit=3).
-			if rev, err := p.GetItemReviewsSummary(ctx, accountKey, it.ID, it.Title); err == nil && rev != nil && rev.TotalReviews > 0 {
+			// Product buyer reviews (/reviews/item/{id}?limit=10, passing catalog_product_id when present).
+			if rev, err := p.GetItemReviewsSummaryWithCatalog(ctx, accountKey, it.ID, it.Title, it.CatalogProductID); err == nil && rev != nil && rev.TotalReviews > 0 {
 				it.ReviewAverage = rev.RatingAverage
 				it.ReviewCount = rev.TotalReviews
 				if len(rev.RecentReviews) > 0 {
@@ -972,6 +942,7 @@ func parseListingMetric(raw map[string]any, unhealthySet, warningSet, missingGTI
 	if cat, ok := raw["catalog_listing"].(bool); ok {
 		lm.CatalogListing = cat
 	}
+	lm.CatalogProductID = asString(raw["catalog_product_id"])
 	if ship, ok := raw["shipping"].(map[string]any); ok {
 		if fs, ok := ship["free_shipping"].(bool); ok {
 			lm.FreeShipping = fs

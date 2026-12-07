@@ -490,3 +490,86 @@ func TestShopeeVariationHydration_ModelListStockAndPrice(t *testing.T) {
 		}
 	}
 }
+
+func TestGetItemComments_ParsesTextPhotosAndReply(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/product/get_comment" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": "",
+			"response": map[string]any{
+				"item_comment_list": []map[string]any{
+					{
+						"comment_id":     9001,
+						"item_id":        58271552758,
+						"order_sn":       "261201ABC",
+						"buyer_username": "m***a",
+						"rating_star":    5,
+						"comment":        "Vaso lindo demais, acabamento perfeito e chegou super bem embalado!",
+						"create_time":    1764900000,
+						"hidden":         false,
+						"media": map[string]any{
+							"image_url_list": []string{"https://cf.shopee.com.br/file/photo1.jpg"},
+						},
+						"comment_reply": map[string]any{
+							"comment": "Muito obrigado pela avaliação! Ficamos felizes que gostou.",
+						},
+					},
+					{
+						"comment_id":     9002,
+						"item_id":        23495384235,
+						"order_sn":       "261202XYZ",
+						"buyer_username": "c***o",
+						"rating_star":    5,
+						"comment":        "",
+						"create_time":    1764800000,
+						"hidden":         false,
+					},
+				},
+				"more":        false,
+				"next_cursor": "",
+			},
+		})
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_1",
+			AccessToken: "tok_test",
+			SellerID:    "555666",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	comments, err := p.GetItemComments(context.Background(), "tenant_1", 50)
+	if err != nil {
+		t.Fatalf("GetItemComments failed: %v", err)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("len(comments) = %d, want 2", len(comments))
+	}
+	if comments[0].Comment != "Vaso lindo demais, acabamento perfeito e chegou super bem embalado!" {
+		t.Fatalf("unexpected comment[0]: %q", comments[0].Comment)
+	}
+	if comments[0].BuyerUsername != "m***a" || comments[0].OrderSN != "261201ABC" {
+		t.Fatalf("unexpected buyer/order: %+v", comments[0])
+	}
+	if comments[0].SellerReply == "" {
+		t.Fatalf("expected SellerReply to be populated")
+	}
+	if len(comments[0].MediaURLs) != 1 || comments[0].MediaURLs[0] != "https://cf.shopee.com.br/file/photo1.jpg" {
+		t.Fatalf("unexpected MediaURLs: %v", comments[0].MediaURLs)
+	}
+	if comments[1].RatingStar != 5 || comments[1].Comment != "" {
+		t.Fatalf("unexpected star-only review: %+v", comments[1])
+	}
+}

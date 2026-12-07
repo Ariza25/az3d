@@ -13,7 +13,6 @@ import {
   Eye,
   FileText,
   FileUp,
-  Flame,
   History,
   Layers,
   Megaphone,
@@ -39,7 +38,6 @@ import { api } from '../../../../services/api';
 import { DailyVisitsChartCard } from './marketplace-reports/DailyVisitsChartCard';
 import { BillingSummarySection } from './marketplace-reports/BillingSummarySection';
 import { AdsAndPromotionsSection } from './marketplace-reports/AdsAndPromotionsSection';
-import { MarketIntelligenceSection } from './marketplace-reports/MarketIntelligenceSection';
 import { PostSaleAndReviewsSection } from './marketplace-reports/PostSaleAndReviewsSection';
 import {
   ChannelBreakdownRow,
@@ -83,7 +81,7 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50] as const;
 
 type AttentionFilter = 'all' | 'stock' | 'photos' | 'gtin' | 'exposure';
 type PerformanceSort = 'revenue' | 'profit' | 'units' | 'visits' | 'conversion' | 'historic' | 'rating';
-type ReportTabId = 'overview' | 'listings' | 'ads_promos' | 'market' | 'post_sale' | 'action_plan';
+type ReportTabId = 'overview' | 'listings' | 'ads_promos' | 'post_sale' | 'action_plan';
 
 const itemMarketplaceCosts = (item: HubListingMetric) =>
   item.period_marketplace_costs ??
@@ -506,8 +504,6 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       (report.advertising?.active_campaigns || 0) +
       (report.promotions?.active_count || 0) +
       (report.promotions?.discounted_items_count || 0);
-    const marketCount =
-      (report.market_intel?.trends?.length || 0) + (report.market_intel?.best_sellers?.length || 0);
     const actionCount = (report.recommendations?.length || 0) + attentionItems.length;
 
     return [
@@ -530,13 +526,6 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         label: 'Ads & Promoções',
         icon: Megaphone,
         badge: adsPromosCount > 0 ? String(adsPromosCount) : undefined,
-        alert: false,
-      },
-      {
-        id: 'market' as ReportTabId,
-        label: 'Mercado & Tendências',
-        icon: Flame,
-        badge: marketCount > 0 ? String(marketCount) : undefined,
         alert: false,
       },
       {
@@ -1752,17 +1741,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </div>
           )}
 
-          {/* TAB 4: MERCADO & TENDÊNCIAS */}
-          {activeTab === 'market' && (
-            <div role="tabpanel" aria-labelledby={`${uid}-tab-market`}>
-              <MarketIntelligenceSection
-                marketIntel={report.market_intel}
-                currency={report.sales.currency_id}
-              />
-            </div>
-          )}
-
-          {/* TAB 5: ATENDIMENTO, PÓS-VENDA & AVALIAÇÕES */}
+          {/* TAB 4: ATENDIMENTO, PÓS-VENDA & AVALIAÇÕES */}
           {activeTab === 'post_sale' && (
             <div role="tabpanel" aria-labelledby={`${uid}-tab-post_sale`}>
               <PostSaleAndReviewsSection

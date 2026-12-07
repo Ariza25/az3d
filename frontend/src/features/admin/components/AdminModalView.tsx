@@ -17,10 +17,8 @@ import {
   PricingCalculator,
   PricingManagementPanel,
   ProductionCostsPanel,
-  FinancePanel,
   MarketplaceConnectionsPanel,
   CarrierSettingsPanel,
-  MarketplaceIntelligencePanel,
   MarketplacePublisherPanel,
   MarketplaceReportsPanel,
 } from './panels';
@@ -54,12 +52,10 @@ export type AdminSection =
   | 'filaments'
   | 'pricing'
   | 'split_3mf'
-  | 'finance'
   | 'settings'
   | 'marketplaces'
   | 'marketplace_publisher'
   | 'marketplace_reports'
-  | 'intelligence'
   | 'image_converter'
   | 'studio_3d';
 
@@ -463,8 +459,6 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
               </div>
             )}
 
-            {activeTab === 'finance' && <FinancePanel tenantId={activeTenant?.id} products={products} />}
-
             {activeTab === 'marketplaces' && (
               <MarketplaceConnectionsPanel
                 tenantId={activeTenant?.id}
@@ -489,10 +483,6 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
                 tenantId={activeTenant?.id}
                 onMessage={onMessage}
               />
-            )}
-
-            {activeTab === 'intelligence' && (
-              <MarketplaceIntelligencePanel tenantId={activeTenant?.id} products={products} />
             )}
 
             {activeTab === 'promotions' && <PromotionsManagementPanel tenantId={activeTenant?.id} />}

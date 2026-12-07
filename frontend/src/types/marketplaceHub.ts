@@ -450,9 +450,15 @@ export interface HubUnreadMessagePack {
 export interface HubProductReviewHighlight {
   item_id: string;
   item_title?: string;
+  channel?: HubMarketplaceID;
   rate: number;
   title?: string;
   content?: string;
+  buyer_name?: string;
+  order_id?: string;
+  variation?: string;
+  seller_reply?: string;
+  media_urls?: string[];
   date_created?: string;
 }
 

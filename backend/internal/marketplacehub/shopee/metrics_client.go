@@ -763,6 +763,200 @@ func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN
 	return inc.EscrowAmount, fees, ship, disc, true
 }
 
+// ItemComment represents one buyer review/comment returned by GET /api/v2/product/get_comment.
+type ItemComment struct {
+	CommentID     int64
+	ItemID        int64
+	OrderSN       string
+	BuyerUsername string
+	RatingStar    int
+	Comment       string
+	CreateTime    int64
+	Hidden        bool
+	SellerReply   string
+	MediaURLs     []string
+}
+
+// GetItemComments calls GET /api/v2/product/get_comment (paginated with cursor) to fetch
+// buyer ratings, text comments, review photos, and seller replies across the shop.
+func (p *Provider) GetItemComments(ctx context.Context, accountKey string, maxComments int) ([]ItemComment, error) {
+	if maxComments <= 0 {
+		maxComments = 60
+	}
+	const maxPages = 3
+	out := make([]ItemComment, 0, min(maxComments, 50))
+	cursor := ""
+
+	for page := 0; page < maxPages && len(out) < maxComments; page++ {
+		pageSize := min(50, maxComments-len(out))
+		if pageSize <= 0 {
+			break
+		}
+		q := url.Values{}
+		q.Set("cursor", cursor)
+		q.Set("page_size", strconv.Itoa(pageSize))
+
+		res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/product/get_comment", q, nil)
+		if err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, err
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, domain.NewUpstreamError(
+				domain.MarketplaceShopee,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao consultar comentários de avaliações na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+				res.JSON,
+			)
+		}
+
+		var payload struct {
+			Response struct {
+				ItemCommentList []rawShopeeComment `json:"item_comment_list"`
+				CommentList     []rawShopeeComment `json:"comment_list"`
+				More            bool               `json:"more"`
+				HasNextPage     bool               `json:"has_next_page"`
+				NextCursor      any                `json:"next_cursor"`
+				Cursor          any                `json:"cursor"`
+			} `json:"response"`
+		}
+		if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+			if len(out) > 0 {
+				return out, nil
+			}
+			return nil, fmt.Errorf("decode shopee get_comment: %w", err)
+		}
+
+		rawList := payload.Response.ItemCommentList
+		if len(rawList) == 0 {
+			rawList = payload.Response.CommentList
+		}
+		if len(rawList) == 0 {
+			break
+		}
+
+		for _, rc := range rawList {
+			c := ItemComment{
+				CommentID:     rc.CommentID,
+				ItemID:        rc.ItemID,
+				OrderSN:       strings.TrimSpace(rc.OrderSN),
+				BuyerUsername: strings.TrimSpace(rc.BuyerUsername),
+				RatingStar:    rc.RatingStar,
+				Comment:       strings.TrimSpace(rc.Comment),
+				CreateTime:    rc.CreateTime,
+				Hidden:        rc.Hidden,
+				MediaURLs:     parseShopeeCommentMedia(rc.Media),
+			}
+			if rc.CommentReply != nil {
+				c.SellerReply = strings.TrimSpace(firstNonEmpty(rc.CommentReply.Comment, rc.CommentReply.Reply))
+			} else if rc.Reply != nil {
+				c.SellerReply = strings.TrimSpace(firstNonEmpty(rc.Reply.Comment, rc.Reply.Reply))
+			}
+			if c.OrderSN == "" && rc.OrderID != "" {
+				c.OrderSN = strings.TrimSpace(rc.OrderID)
+			}
+			out = append(out, c)
+			if len(out) >= maxComments {
+				break
+			}
+		}
+
+		nextCursor := shopeeCursorString(payload.Response.NextCursor)
+		if nextCursor == "" {
+			nextCursor = shopeeCursorString(payload.Response.Cursor)
+		}
+		hasMore := payload.Response.More || payload.Response.HasNextPage
+		if !hasMore || nextCursor == "" || nextCursor == cursor {
+			break
+		}
+		cursor = nextCursor
+	}
+
+	return out, nil
+}
+
+type rawShopeeCommentReply struct {
+	Comment string `json:"comment"`
+	Reply   string `json:"reply"`
+}
+
+type rawShopeeComment struct {
+	CommentID     int64                  `json:"comment_id"`
+	ItemID        int64                  `json:"item_id"`
+	OrderSN       string                 `json:"order_sn"`
+	OrderID       string                 `json:"order_id"`
+	BuyerUsername string                 `json:"buyer_username"`
+	RatingStar    int                    `json:"rating_star"`
+	Comment       string                 `json:"comment"`
+	CreateTime    int64                  `json:"create_time"`
+	Hidden        bool                   `json:"hidden"`
+	CommentReply  *rawShopeeCommentReply `json:"comment_reply"`
+	Reply         *rawShopeeCommentReply `json:"reply"`
+	Media         json.RawMessage        `json:"media"`
+}
+
+func shopeeCursorString(v any) string {
+	switch t := v.(type) {
+	case string:
+		return strings.TrimSpace(t)
+	case float64:
+		if t == 0 {
+			return ""
+		}
+		return strconv.FormatInt(int64(t), 10)
+	case int64:
+		if t == 0 {
+			return ""
+		}
+		return strconv.FormatInt(t, 10)
+	default:
+		return ""
+	}
+}
+
+func parseShopeeCommentMedia(raw json.RawMessage) []string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "[]" || trimmed == "{}" {
+		return nil
+	}
+	var urls []string
+	appendURL := func(u string) {
+		u = strings.TrimSpace(u)
+		if (strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")) && len(urls) < 4 {
+			urls = append(urls, u)
+		}
+	}
+
+	// Format A: array of {type, url} objects
+	var arr []struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	}
+	if err := json.Unmarshal(raw, &arr); err == nil && len(arr) > 0 {
+		for _, m := range arr {
+			appendURL(m.URL)
+		}
+		return urls
+	}
+
+	// Format B: object with {image_url_list: [...], video_url_list: [...]}
+	var obj struct {
+		ImageURLList []string `json:"image_url_list"`
+		VideoURLList []string `json:"video_url_list"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil {
+		for _, u := range obj.ImageURLList {
+			appendURL(u)
+		}
+	}
+	return urls
+}
+
 func extractShopeeMetricValue(m map[string]any) (float64, bool) {
 	for _, key := range []string{"current_period", "my_shop_performance", "current_val", "value"} {
 		if raw, exists := m[key]; exists && raw != nil {

@@ -186,6 +186,7 @@ type ListingMetric struct {
 	LogisticType           string        `json:"logistic_type,omitempty"`
 	FreeShipping           bool          `json:"free_shipping"`
 	CatalogListing         bool          `json:"catalog_listing"`
+	CatalogProductID       string        `json:"catalog_product_id,omitempty"`
 	Price                  float64       `json:"price"`
 	RegularPrice           float64       `json:"regular_price,omitempty"`
 	PromoPrice             float64       `json:"promo_price,omitempty"`
@@ -387,12 +388,18 @@ type UnreadMessagePack struct {
 
 // ProductReviewHighlight captures a recent buyer opinion on one of the store's listings.
 type ProductReviewHighlight struct {
-	ItemID      string `json:"item_id"`
-	ItemTitle   string `json:"item_title,omitempty"`
-	Rate        int    `json:"rate"`
-	Title       string `json:"title,omitempty"`
-	Content     string `json:"content,omitempty"`
-	DateCreated string `json:"date_created,omitempty"`
+	ItemID      string        `json:"item_id"`
+	ItemTitle   string        `json:"item_title,omitempty"`
+	Channel     MarketplaceID `json:"channel,omitempty"`
+	Rate        int           `json:"rate"`
+	Title       string        `json:"title,omitempty"`
+	Content     string        `json:"content,omitempty"`
+	BuyerName   string        `json:"buyer_name,omitempty"`
+	OrderID     string        `json:"order_id,omitempty"`
+	Variation   string        `json:"variation,omitempty"`
+	SellerReply string        `json:"seller_reply,omitempty"`
+	MediaURLs   []string      `json:"media_urls,omitempty"`
+	DateCreated string        `json:"date_created,omitempty"`
 }
 
 // MarketIntelligenceMetrics captures category search trends and top 20 best sellers for the seller's main category.

@@ -8,8 +8,11 @@ import {
   FileUp,
   Layers,
   Loader2,
+  Minus,
   Package,
+  Plus,
   Save,
+  Trash2,
   X,
   Zap,
 } from 'lucide-react';
@@ -42,7 +45,82 @@ interface ListingCostModalProps {
   }) => void;
 }
 
+interface KitPartItem {
+  id: string;
+  fileName: string;
+  productWeightGrams: number;
+  supportWeightGrams: number;
+  printMinutes: number;
+  quantity: number;
+  thumbnailBase64?: string;
+  isEstimated?: boolean;
+  estimationNote?: string;
+  dimensions?: string;
+  material?: string;
+  layerHeight?: string;
+}
+
 const round2 = (v: number) => Math.round((v || 0) * 100) / 100;
+
+function parseSavedKitParts(rawSettings?: string): KitPartItem[] {
+  if (!rawSettings) return [];
+  try {
+    const parsed = JSON.parse(rawSettings);
+    const list = Array.isArray(parsed?.kit_parts) ? parsed.kit_parts : [];
+    return list
+      .filter((p: any) => p && typeof p.file_name === 'string')
+      .map((p: any, idx: number) => ({
+        id: `saved-${idx}-${p.file_name}`,
+        fileName: String(p.file_name),
+        productWeightGrams: Math.max(0, Number(p.product_weight_grams) || 0),
+        supportWeightGrams: Math.max(0, Number(p.support_weight_grams) || 0),
+        printMinutes: Math.max(0, Math.round(Number(p.print_minutes) || 0)),
+        quantity: Math.max(1, Math.min(99, Math.round(Number(p.quantity) || 1))),
+        isEstimated: Boolean(p.is_estimated),
+        dimensions: typeof p.dimensions === 'string' ? p.dimensions : undefined,
+        material: typeof p.material === 'string' ? p.material : undefined,
+        layerHeight: typeof p.layer_height === 'string' ? p.layer_height : undefined,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function serializeKitParts(parts: KitPartItem[]): string {
+  return JSON.stringify({
+    kit_parts: parts.map((p) => ({
+      file_name: p.fileName,
+      product_weight_grams: round2(p.productWeightGrams),
+      support_weight_grams: round2(p.supportWeightGrams),
+      print_minutes: Math.round(p.printMinutes),
+      quantity: p.quantity,
+      is_estimated: Boolean(p.isEstimated),
+      dimensions: p.dimensions || undefined,
+      material: p.material || undefined,
+      layer_height: p.layerHeight || undefined,
+    })),
+  });
+}
+
+function sumKitParts(parts: KitPartItem[]) {
+  let productWeightGrams = 0;
+  let supportWeightGrams = 0;
+  let printMinutes = 0;
+  let totalPieces = 0;
+  for (const p of parts) {
+    const qty = Math.max(1, p.quantity || 1);
+    productWeightGrams += (p.productWeightGrams || 0) * qty;
+    supportWeightGrams += (p.supportWeightGrams || 0) * qty;
+    printMinutes += (p.printMinutes || 0) * qty;
+    totalPieces += qty;
+  }
+  return {
+    productWeightGrams: round2(productWeightGrams),
+    supportWeightGrams: round2(supportWeightGrams),
+    printMinutes: Math.round(printMinutes),
+    totalPieces,
+  };
+}
 
 function computeLocalOperationalCost(input: PrintingPricingInput) {
   const totalGrams = Math.max(0, input.productWeightGrams) + Math.max(0, input.supportWeightGrams);
@@ -90,7 +168,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
   const [isParsing3MF, setIsParsing3MF] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
-  const [parsed3MF, setParsed3MF] = useState<Parsed3MFResult | null>(null);
+  const [kitParts, setKitParts] = useState<KitPartItem[]>([]);
   const [spools, setSpools] = useState<FilamentSpool[]>([]);
   const [selectedSpoolId, setSelectedSpoolId] = useState<number | ''>('');
   const [linkedInfo, setLinkedInfo] = useState<string | null>(null);
@@ -113,7 +191,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
     let cancelled = false;
     setIsLoadingInitial(true);
     setError(null);
-    setParsed3MF(null);
+    setKitParts([]);
     setSelectedSpoolId('');
     setLinkedInfo(null);
 
@@ -126,6 +204,10 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
         setSpools(fetchedSpools || []);
         const d = lookup.defaults;
         const snap = lookup.snapshot;
+        const restoredParts = parseSavedKitParts((lookup.product as any)?.slicer_settings);
+        if (restoredParts.length > 0) {
+          setKitParts(restoredParts);
+        }
         if (snap) {
           setLinkedInfo(`Custo atual vinculado (${currencyBRL(snap.operational_cost)}/un.) — atualize o .3MF ou parâmetros abaixo.`);
           setInput({
@@ -145,6 +227,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
             platformFeePercent: snap.platform_fee_percent || d?.default_platform_fee_percent || DEFAULT_PRINTING_PRICING.platformFeePercent,
             paymentFeePercent: snap.payment_fee_percent || d?.default_payment_fee_percent || DEFAULT_PRINTING_PRICING.paymentFeePercent,
             fixedFee: snap.fixed_fee ?? d?.default_fixed_fee ?? 0,
+            slicerSettings: (lookup.product as any)?.slicer_settings || undefined,
           });
         } else {
           setInput({
@@ -231,32 +314,79 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
     setInput((prev) => ({ ...prev, [field]: Number.isFinite(val) ? Math.max(0, val) : 0 }));
   };
 
-  const handleUpload3MF = async (file: File) => {
-    if (!file.name.toLowerCase().endsWith('.3mf')) {
-      setError('Por favor, selecione um arquivo com extensão .3mf.');
+  const syncInputFromKitParts = (nextParts: KitPartItem[]) => {
+    setKitParts(nextParts);
+    if (nextParts.length === 0) {
+      setInput((prev) => ({
+        ...prev,
+        productWeightGrams: 0,
+        supportWeightGrams: 0,
+        printMinutes: 0,
+        slicerSettings: undefined,
+      }));
+      return;
+    }
+    const totals = sumKitParts(nextParts);
+    const first = nextParts[0];
+    setInput((prev) => ({
+      ...prev,
+      productWeightGrams: totals.productWeightGrams,
+      supportWeightGrams: totals.supportWeightGrams,
+      printMinutes: totals.printMinutes,
+      dimensions: nextParts.length === 1 ? first.dimensions || prev.dimensions : `${totals.totalPieces} peças no kit`,
+      material: first.material || prev.material,
+      layerHeight: first.layerHeight || prev.layerHeight,
+      slicerSettings: serializeKitParts(nextParts),
+    }));
+  };
+
+  const handleUpload3MFs = async (files: FileList | File[]) => {
+    const validFiles = Array.from(files).filter((f) => f.name.toLowerCase().endsWith('.3mf'));
+    if (validFiles.length === 0) {
+      setError('Por favor, selecione um ou mais arquivos com extensão .3mf.');
       return;
     }
     setIsParsing3MF(true);
     setError(null);
     try {
-      const parsed = await api.parse3MF(file, tenantId);
-      setParsed3MF(parsed);
-      setInput((prev) => ({
-        ...prev,
-        productWeightGrams: parsed.product_weight_grams > 0 ? parsed.product_weight_grams : prev.productWeightGrams,
-        supportWeightGrams: parsed.support_weight_grams >= 0 ? parsed.support_weight_grams : prev.supportWeightGrams,
-        printMinutes: parsed.print_minutes > 0 ? parsed.print_minutes : prev.printMinutes,
-        dimensions: parsed.dimensions || prev.dimensions,
-        material: parsed.material || prev.material,
-        layerHeight: parsed.layer_height || prev.layerHeight,
-        slicerSettings: parsed.raw_settings_json || prev.slicerSettings,
+      const parsedResults: Parsed3MFResult[] = [];
+      for (const file of validFiles) {
+        const parsed = await api.parse3MF(file, tenantId);
+        parsedResults.push(parsed);
+      }
+      const addedParts: KitPartItem[] = parsedResults.map((parsed, idx) => ({
+        id: `${Date.now()}-${idx}-${parsed.file_name}`,
+        fileName: parsed.file_name,
+        productWeightGrams: parsed.product_weight_grams || 0,
+        supportWeightGrams: parsed.support_weight_grams || 0,
+        printMinutes: parsed.print_minutes || 0,
+        quantity: 1,
+        thumbnailBase64: parsed.thumbnail_base64,
+        isEstimated: parsed.is_estimated,
+        estimationNote: parsed.estimation_note,
+        dimensions: parsed.dimensions,
+        material: parsed.material,
+        layerHeight: parsed.layer_height,
       }));
+      syncInputFromKitParts([...kitParts, ...addedParts]);
     } catch (err: any) {
       setError(err.message || 'Falha ao ler arquivo .3mf.');
     } finally {
       setIsParsing3MF(false);
     }
   };
+
+  const handlePartQuantityChange = (partId: string, nextQty: number) => {
+    const safeQty = Math.max(1, Math.min(99, Math.round(nextQty) || 1));
+    const updated = kitParts.map((p) => (p.id === partId ? { ...p, quantity: safeQty } : p));
+    syncInputFromKitParts(updated);
+  };
+
+  const handleRemovePart = (partId: string) => {
+    syncInputFromKitParts(kitParts.filter((p) => p.id !== partId));
+  };
+
+  const kitTotals = useMemo(() => sumKitParts(kitParts), [kitParts]);
 
   const handleSelectSpool = (id: number | '') => {
     setSelectedSpoolId(id);
@@ -363,7 +493,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                 Custo 3D (.3MF + kWh + Embalagem) — {item.title}
               </h1>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                Anexe o arquivo .3MF e confirme tarifa de energia (kWh) e embalagem para deduzir automaticamente nos relatórios.
+                Anexe 1 arquivo .3MF (item único) ou vários .3MF (para kits) e confirme kWh e embalagem. O relatório multiplica automaticamente pelas unidades vendidas.
               </p>
             </div>
             <button
@@ -384,7 +514,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
               </div>
             )}
 
-            {linkedInfo && !parsed3MF && (
+            {linkedInfo && kitParts.length === 0 && (
               <div className="flex items-center gap-2 rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-xs text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>{linkedInfo}</span>
@@ -398,13 +528,13 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
               </div>
             ) : (
               <>
-                {/* 1. Upload .3MF */}
+                {/* 1. Upload 1 or multiple .3MF (single item or Kit) */}
                 <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-1">
                     <span className="text-[11px] font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-                      1. Anexar arquivo .3MF (Bambu Studio / OrcaSlicer / PrusaSlicer)
+                      1. Anexar .3MF (1 arquivo ou vários para montar um Kit)
                     </span>
-                    <span className="text-[10px] text-slate-400">Até 25 MB · aceita .3mf e .gcode.3mf</span>
+                    <span className="text-[10px] text-slate-400">Até 25 MB/arquivo · aceita vários .3mf simultâneos</span>
                   </div>
 
                   <div
@@ -416,8 +546,9 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                     onDrop={(e) => {
                       e.preventDefault();
                       setIsDragging(false);
-                      const dropped = e.dataTransfer.files?.[0];
-                      if (dropped) void handleUpload3MF(dropped);
+                      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                        void handleUpload3MFs(e.dataTransfer.files);
+                      }
                     }}
                     className={`relative flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-4 text-center transition ${
                       isDragging
@@ -429,17 +560,19 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                       ref={fileInputRef}
                       type="file"
                       accept=".3mf"
+                      multiple
                       className="hidden"
                       onChange={(e) => {
-                        const f = e.target.files?.[0];
-                        if (f) void handleUpload3MF(f);
+                        if (e.target.files && e.target.files.length > 0) {
+                          void handleUpload3MFs(e.target.files);
+                        }
                         e.target.value = '';
                       }}
                     />
                     {isParsing3MF ? (
                       <div className="flex items-center gap-2 text-xs font-bold text-cyan-700 dark:text-laser-400">
                         <Loader2 className="h-4 w-4 animate-spin" />
-                        <span>Analisando geometria e perfil do .3MF...</span>
+                        <span>Analisando geometria e perfil do(s) .3MF...</span>
                       </div>
                     ) : (
                       <button
@@ -449,54 +582,121 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                         className="inline-flex items-center gap-2 rounded-xl bg-cyan-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-cyan-700 dark:bg-laser-400 dark:text-chumbo-950 dark:hover:bg-laser-300"
                       >
                         <FileUp className="h-4 w-4" aria-hidden="true" />
-                        <span>{parsed3MF ? 'Trocar arquivo .3MF' : 'Selecionar ou arrastar .3MF'}</span>
+                        <span>
+                          {kitParts.length > 0
+                            ? '+ Adicionar outro .3MF (compor kit)'
+                            : 'Selecionar ou arrastar .3MF (1 ou mais)'}
+                        </span>
                       </button>
                     )}
                     <span className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Extrai automaticamente gramas de filamento, suporte, tempo de impressão, material e camada.
+                      Para kits com 3 vasos diferentes, anexe os 3 arquivos .3MF. Para 3 iguais, anexe 1 e mude a quantidade para 3×.
                     </span>
                   </div>
 
-                  {parsed3MF && (
+                  {kitParts.length > 0 && (
                     <div className="space-y-2 rounded-xl border border-cyan-300 bg-cyan-50/70 p-3 dark:border-laser-500/40 dark:bg-laser-500/10">
-                      <div className="flex items-center gap-3">
-                        {parsed3MF.thumbnail_base64 && (
-                          <img
-                            src={parsed3MF.thumbnail_base64}
-                            alt={`Prévia ${parsed3MF.file_name}`}
-                            className="h-14 w-14 shrink-0 rounded-lg border border-slate-200 bg-white object-contain dark:border-chumbo-700 dark:bg-chumbo-950"
-                          />
-                        )}
-                        <div className="min-w-0 flex-1 text-xs">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <strong className="truncate text-slate-900 dark:text-white">{parsed3MF.file_name}</strong>
-                            <span
-                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold ${
-                                parsed3MF.is_estimated
-                                  ? 'border border-amber-300 bg-amber-100 text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/20 dark:text-amber-200'
-                                  : 'border border-emerald-300 bg-emerald-100 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/20 dark:text-emerald-200'
-                              }`}
-                            >
-                              {parsed3MF.is_estimated ? 'Estimativa geométrica' : 'Fatiamento exato'}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                            <span>Peça: <strong>{parsed3MF.product_weight_grams}g</strong></span>
-                            {(parsed3MF.support_weight_grams || 0) > 0 && (
-                              <span>Suporte: <strong>{parsed3MF.support_weight_grams}g</strong></span>
-                            )}
-                            <span>Tempo: <strong>{formatPrintDuration(parsed3MF.print_minutes)}</strong></span>
-                            {parsed3MF.dimensions && <span>{parsed3MF.dimensions}</span>}
-                            {parsed3MF.layer_height && <span>Camada {parsed3MF.layer_height}</span>}
-                            {parsed3MF.material && <span>{parsed3MF.material}</span>}
-                          </div>
-                        </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-cyan-950 dark:text-laser-200">
+                        <span>
+                          {kitParts.length === 1 && kitTotals.totalPieces === 1
+                            ? 'Peça anexada (.3MF)'
+                            : `Composição do Kit (${kitParts.length} arquivo(s) · ${kitTotals.totalPieces} peças por kit)`}
+                        </span>
+                        <span className="font-mono">
+                          Total: {(kitTotals.productWeightGrams + kitTotals.supportWeightGrams).toFixed(1)}g ·{' '}
+                          {formatPrintDuration(kitTotals.printMinutes)}
+                        </span>
                       </div>
-                      {parsed3MF.is_estimated && parsed3MF.estimation_note && (
-                        <p className="rounded-lg border border-amber-300/70 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
-                          {parsed3MF.estimation_note}
-                        </p>
-                      )}
+
+                      <ul className="space-y-2">
+                        {kitParts.map((part) => {
+                          const unitGrams = round2(part.productWeightGrams + part.supportWeightGrams);
+                          return (
+                            <li
+                              key={part.id}
+                              className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs dark:border-chumbo-700 dark:bg-chumbo-950/80"
+                            >
+                              <div className="flex items-center gap-2.5">
+                                {part.thumbnailBase64 && (
+                                  <img
+                                    src={part.thumbnailBase64}
+                                    alt={`Miniatura do modelo ${part.fileName}`}
+                                    width={44}
+                                    height={44}
+                                    loading="lazy"
+                                    className="h-11 w-11 shrink-0 rounded-md border border-slate-200 bg-white object-contain dark:border-chumbo-700 dark:bg-chumbo-900"
+                                  />
+                                )}
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <strong className="truncate text-slate-900 dark:text-white">{part.fileName}</strong>
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                        part.isEstimated
+                                          ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
+                                          : 'bg-emerald-100 text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-200'
+                                      }`}
+                                    >
+                                      {part.isEstimated ? 'Estimativa geométrica' : 'Fatiamento exato'}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 flex flex-wrap gap-x-2.5 gap-y-0.5 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                                    <span>
+                                      1×: <strong>{unitGrams}g</strong> ({formatPrintDuration(part.printMinutes)})
+                                    </span>
+                                    {part.quantity > 1 && (
+                                      <span className="text-cyan-700 dark:text-laser-400">
+                                        {part.quantity}×: <strong>{round2(unitGrams * part.quantity)}g</strong> (
+                                        {formatPrintDuration(part.printMinutes * part.quantity)})
+                                      </span>
+                                    )}
+                                    {part.material && <span>{part.material}</span>}
+                                  </div>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <button
+                                    type="button"
+                                    aria-label={`Diminuir quantidade de ${part.fileName}`}
+                                    disabled={part.quantity <= 1}
+                                    onClick={() => handlePartQuantityChange(part.id, part.quantity - 1)}
+                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200"
+                                  >
+                                    <Minus className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <span
+                                    className="min-w-[28px] text-center font-mono text-xs font-extrabold text-slate-900 dark:text-white"
+                                    aria-label={`Quantidade de ${part.fileName}: ${part.quantity}`}
+                                  >
+                                    {part.quantity}×
+                                  </span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Aumentar quantidade de ${part.fileName}`}
+                                    onClick={() => handlePartQuantityChange(part.id, part.quantity + 1)}
+                                    className="flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200"
+                                  >
+                                    <Plus className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remover ${part.fileName}`}
+                                    onClick={() => handleRemovePart(part.id)}
+                                    className="ml-1 flex h-7 w-7 items-center justify-center rounded-lg border border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                              {part.isEstimated && part.estimationNote && (
+                                <p className="mt-1.5 rounded border border-amber-300/70 bg-amber-50 px-2 py-1 text-[10px] text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+                                  {part.estimationNote}
+                                </p>
+                              )}
+                            </li>
+                          );
+                        })}
+                      </ul>
                     </div>
                   )}
                 </div>
@@ -596,7 +796,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                         />
                         <NumericInput
                           id={`${uid}-pkg`}
-                          label="Embalagem"
+                          label="Embalagem (envio)"
                           suffix="R$"
                           value={input.packagingCost}
                           onChange={(v) => handleNumberChange('packagingCost', v)}

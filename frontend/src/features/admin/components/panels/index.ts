@@ -1,7 +1,5 @@
 export * from './CarrierSettingsPanel';
-export * from './FinancePanel';
 export * from './MarketplaceConnectionsPanel';
-export * from './MarketplaceIntelligencePanel';
 export * from './MarketplacePublisherPanel';
 export * from './MarketplaceReportsPanel';
 export * from './PricingCalculator';

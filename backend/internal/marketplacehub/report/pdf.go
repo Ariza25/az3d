@@ -1066,7 +1066,7 @@ func drawWarningsBox(pdf *fpdf.Fpdf, tr func(string) string, warnings []string) 
 }
 
 func hasExtraIntelligence(r domain.StoreMetricsReport) bool {
-	return r.BillingSummary != nil || r.Advertising != nil || r.Promotions != nil || r.PostSale != nil || r.MarketIntel != nil
+	return r.BillingSummary != nil || r.Advertising != nil || r.Promotions != nil || r.PostSale != nil
 }
 
 func drawExtraIntelligenceSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsReport) {
@@ -1135,21 +1135,6 @@ func drawExtraIntelligenceSection(pdf *fpdf.Fpdf, tr func(string) string, r doma
 			lines: []string{
 				fmt.Sprintf("Campanhas ativas: %d | Elegíveis/convites: %d", pr.ActiveCount, pr.CandidateCount),
 				fmt.Sprintf("Anúncios com preço promocional ativo: %d", pr.DiscountedItemsCount),
-			},
-		})
-	}
-
-	if mi := r.MarketIntel; mi != nil && (len(mi.Trends) > 0 || len(mi.BestSellers) > 0) {
-		topKws := make([]string, 0, 4)
-		for i := 0; i < len(mi.Trends) && i < 4; i++ {
-			topKws = append(topKws, mi.Trends[i].Keyword)
-		}
-		cards = append(cards, miniCard{
-			title:  truncateStr("Mercado: "+fallbackStr(mi.PrimaryCategoryName, mi.PrimaryCategoryID), 42),
-			accent: colBlue,
-			lines: []string{
-				fmt.Sprintf("Tendências coletadas: %d | Top Mais Vendidos: %d", len(mi.Trends), len(mi.BestSellers)),
-				truncateStr("Em alta: "+strings.Join(topKws, ", "), 64),
 			},
 		})
 	}

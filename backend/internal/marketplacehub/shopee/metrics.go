@@ -174,13 +174,14 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	}
 
 	var (
-		baseItems    []map[string]any
-		extraByID    map[int64]ItemExtraInfo
-		orderDetails []OrderDetail
+		baseItems      []map[string]any
+		extraByID      map[int64]ItemExtraInfo
+		orderDetails   []OrderDetail
+		shopeeComments []ItemComment
 	)
 
 	var wg2 sync.WaitGroup
-	wg2.Add(3)
+	wg2.Add(4)
 	go func() {
 		defer wg2.Done()
 		items, e := p.GetItemsBaseInfoBulk(ctx, accountKey, allItemIDs)
@@ -204,6 +205,15 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 			addWarn("Falha parcial ao buscar detalhes dos pedidos (get_order_detail): " + e.Error())
 		}
 		orderDetails = details
+	}()
+	go func() {
+		defer wg2.Done()
+		comments, e := p.GetItemComments(ctx, accountKey, 60)
+		if e != nil {
+			addWarn("Falha parcial ao consultar comentários de avaliações na Shopee (get_comment): " + e.Error())
+			return
+		}
+		shopeeComments = comments
 	}()
 	wg2.Wait()
 
@@ -268,15 +278,82 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		AvgResponseMinutes:    round2(shopPerf.ChatResponseMins),
 		MedianResponseMinutes: round2(shopPerf.ChatResponseMins),
 	}
-	if ratingCount > 0 || totalReviewComments > 0 || shopPerf.ShopRating > 0 {
+	// Map Shopee buyer comments (from v2.product.get_comment) to ProductReviewHighlight.
+	itemTitleByID := make(map[int64]string, len(items)+len(orderDetails))
+	for _, od := range orderDetails {
+		for _, oi := range od.ItemList {
+			if oi.ItemID > 0 && strings.TrimSpace(oi.ItemName) != "" {
+				itemTitleByID[oi.ItemID] = strings.TrimSpace(oi.ItemName)
+			}
+		}
+	}
+	for _, lm := range items {
+		if id64, err := strconv.ParseInt(lm.ID, 10, 64); err == nil && id64 > 0 && strings.TrimSpace(lm.Title) != "" {
+			itemTitleByID[id64] = strings.TrimSpace(lm.Title)
+		}
+	}
+
+	recentReviews := make([]domain.ProductReviewHighlight, 0, len(shopeeComments))
+	commentedItemSet := make(map[int64]bool)
+	var commentStarSum float64
+	commentStarCount := 0
+	for _, sc := range shopeeComments {
+		if sc.Hidden {
+			continue
+		}
+		if sc.RatingStar <= 0 && sc.Comment == "" {
+			continue
+		}
+		if sc.ItemID > 0 {
+			commentedItemSet[sc.ItemID] = true
+		}
+		if sc.RatingStar > 0 {
+			commentStarSum += float64(sc.RatingStar)
+			commentStarCount++
+		}
+		createdISO := ""
+		if sc.CreateTime > 0 {
+			createdISO = time.Unix(sc.CreateTime, 0).UTC().Format(time.RFC3339)
+		}
+		idStr := ""
+		if sc.ItemID > 0 {
+			idStr = strconv.FormatInt(sc.ItemID, 10)
+		}
+		recentReviews = append(recentReviews, domain.ProductReviewHighlight{
+			ItemID:      idStr,
+			ItemTitle:   itemTitleByID[sc.ItemID],
+			Channel:     domain.MarketplaceShopee,
+			Rate:        sc.RatingStar,
+			Content:     sc.Comment,
+			BuyerName:   sc.BuyerUsername,
+			OrderID:     sc.OrderSN,
+			SellerReply: sc.SellerReply,
+			MediaURLs:   sc.MediaURLs,
+			DateCreated: createdISO,
+		})
+	}
+	sort.Slice(recentReviews, func(i, j int) bool {
+		return recentReviews[i].DateCreated > recentReviews[j].DateCreated
+	})
+	if len(recentReviews) > 40 {
+		recentReviews = recentReviews[:40]
+	}
+
+	if ratingCount > 0 || totalReviewComments > 0 || shopPerf.ShopRating > 0 || len(recentReviews) > 0 {
 		avgR := shopPerf.ShopRating
 		if avgR == 0 && ratingCount > 0 {
 			avgR = round2(ratingSum / float64(ratingCount))
 		}
+		if avgR == 0 && commentStarCount > 0 {
+			avgR = round2(commentStarSum / float64(commentStarCount))
+		}
+		reviewedItems := max(ratingCount, len(commentedItemSet))
+		totalRevs := max(max(totalReviewComments, ratingCount), len(recentReviews))
 		report.PostSale = &domain.PostSaleMetrics{
-			ReviewedItemsCount: ratingCount,
-			TotalReviewsCount:  max(totalReviewComments, ratingCount),
+			ReviewedItemsCount: reviewedItems,
+			TotalReviewsCount:  totalRevs,
 			AvgStoreRating:     round2(avgR),
+			RecentReviews:      recentReviews,
 		}
 	}
 	report.Catalog = buildShopeeCatalogSummary(normalTotal, unlistTotal, reviewTotal, bannedTotal, items)

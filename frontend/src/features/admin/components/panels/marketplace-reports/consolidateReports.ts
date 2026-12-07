@@ -254,7 +254,7 @@ function mergePostSale(reports: HubStoreMetricsReport[]): HubPostSaleMetrics | u
   const unreadPacks: HubUnreadMessagePack[] = [];
   const recentReviews: HubProductReviewHighlight[] = [];
 
-  for (const { ps } of list) {
+  for (const { mp, ps } of list) {
     openClaims += ps.open_claims_count || 0;
     recentClaims += ps.recent_claims_count || 0;
     unreadMessages += ps.unread_messages_count || 0;
@@ -266,7 +266,14 @@ function mergePostSale(reports: HubStoreMetricsReport[]): HubPostSaleMetrics | u
     }
     if (ps.claims) claims.push(...ps.claims);
     if (ps.unread_packs) unreadPacks.push(...ps.unread_packs);
-    if (ps.recent_reviews) recentReviews.push(...ps.recent_reviews);
+    if (ps.recent_reviews) {
+      for (const rev of ps.recent_reviews) {
+        recentReviews.push({
+          ...rev,
+          channel: rev.channel || mp,
+        });
+      }
+    }
   }
 
   recentReviews.sort((a, b) => (b.date_created || '').localeCompare(a.date_created || ''));
@@ -281,7 +288,7 @@ function mergePostSale(reports: HubStoreMetricsReport[]): HubPostSaleMetrics | u
     avg_store_rating: totalReviews > 0 ? round2(weightedRatingSum / totalReviews) : 0,
     claims,
     unread_packs: unreadPacks,
-    recent_reviews: recentReviews.slice(0, 15),
+    recent_reviews: recentReviews.slice(0, 40),
   };
 }
 
@@ -558,7 +565,6 @@ export function consolidateStoreReports(
   );
   topUnansweredItems.sort((a, b) => b.count - a.count);
 
-  const marketIntel = validReports.find((r) => r.market_intel)?.market_intel;
   const currencyId = validReports[0]?.sales.currency_id || 'BRL';
 
   const report: HubStoreMetricsReport = {
@@ -672,7 +678,6 @@ export function consolidateStoreReports(
     advertising: mergeAdvertising(validReports),
     promotions: mergePromotions(validReports),
     post_sale: mergePostSale(validReports),
-    market_intel: marketIntel,
     warnings: mergedWarnings,
   };
 

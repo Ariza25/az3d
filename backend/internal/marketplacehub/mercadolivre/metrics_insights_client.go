@@ -842,9 +842,18 @@ func (p *Provider) GetListingFeeEstimate(ctx context.Context, accountKey, siteID
 	}, nil
 }
 
-// GetItemReviewsSummary calls GET /reviews/item/{item_id}?limit=3 to read buyer ratings & latest comments.
+// GetItemReviewsSummary calls GET /reviews/item/{item_id}?limit=10 to read buyer ratings & latest comments.
 func (p *Provider) GetItemReviewsSummary(ctx context.Context, accountKey, itemID, itemTitle string) (*ItemReviewsSummary, error) {
-	path := fmt.Sprintf("/reviews/item/%s?limit=3", url.PathEscape(itemID))
+	return p.GetItemReviewsSummaryWithCatalog(ctx, accountKey, itemID, itemTitle, "")
+}
+
+// GetItemReviewsSummaryWithCatalog calls GET /reviews/item/{item_id}?limit=10 (plus optional catalog_product_id)
+// to read buyer ratings, full text comments, purchased variation, and review media.
+func (p *Provider) GetItemReviewsSummaryWithCatalog(ctx context.Context, accountKey, itemID, itemTitle, catalogProductID string) (*ItemReviewsSummary, error) {
+	path := fmt.Sprintf("/reviews/item/%s?limit=10", url.PathEscape(itemID))
+	if strings.TrimSpace(catalogProductID) != "" {
+		path += "&catalog_product_id=" + url.QueryEscape(strings.TrimSpace(catalogProductID))
+	}
 	res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
@@ -866,10 +875,23 @@ func (p *Provider) GetItemReviewsSummary(ctx context.Context, accountKey, itemID
 		} `json:"paging"`
 		RatingAverage float64 `json:"rating_average"`
 		Reviews       []struct {
-			Rate        int    `json:"rate"`
-			Title       string `json:"title"`
-			Content     string `json:"content"`
-			DateCreated string `json:"date_created"`
+			Rate                int    `json:"rate"`
+			Title               string `json:"title"`
+			Content             string `json:"content"`
+			DateCreated         string `json:"date_created"`
+			AttributesVariation []struct {
+				AttributeName string `json:"attribute_name"`
+				ValueName     string `json:"value_name"`
+			} `json:"attributes_variation"`
+			Media []struct {
+				Type       string `json:"type"`
+				URL        string `json:"url"`
+				Thumbnail  string `json:"thumbnail"`
+				Variations []struct {
+					Size string `json:"size"`
+					URL  string `json:"url"`
+				} `json:"variations"`
+			} `json:"media"`
 		} `json:"reviews"`
 	}
 	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
@@ -886,12 +908,44 @@ func (p *Provider) GetItemReviewsSummary(ctx context.Context, accountKey, itemID
 		if strings.TrimSpace(r.Title) == "" && strings.TrimSpace(r.Content) == "" && r.Rate <= 0 {
 			continue
 		}
+		var varParts []string
+		for _, av := range r.AttributesVariation {
+			v := strings.TrimSpace(av.ValueName)
+			if v == "" {
+				continue
+			}
+			k := strings.TrimSpace(av.AttributeName)
+			if k != "" {
+				varParts = append(varParts, k+": "+v)
+			} else {
+				varParts = append(varParts, v)
+			}
+		}
+		var mediaURLs []string
+		for _, m := range r.Media {
+			var u string
+			if strings.EqualFold(m.Type, "photo") && len(m.Variations) > 0 {
+				u = strings.TrimSpace(m.Variations[0].URL)
+			}
+			if u == "" {
+				u = strings.TrimSpace(firstNonEmpty(m.Thumbnail, m.URL))
+			}
+			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+				mediaURLs = append(mediaURLs, u)
+				if len(mediaURLs) >= 4 {
+					break
+				}
+			}
+		}
 		out.RecentReviews = append(out.RecentReviews, domain.ProductReviewHighlight{
 			ItemID:      itemID,
 			ItemTitle:   itemTitle,
+			Channel:     domain.MarketplaceMercadoLivre,
 			Rate:        r.Rate,
 			Title:       strings.TrimSpace(r.Title),
 			Content:     strings.TrimSpace(r.Content),
+			Variation:   strings.Join(varParts, " · "),
+			MediaURLs:   mediaURLs,
 			DateCreated: r.DateCreated,
 		})
 	}
