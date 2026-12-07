@@ -1,4 +1,5 @@
 export type HubMarketplaceID = 'mercadolivre' | 'shopee' | 'amazon';
+export type HubReportChannelID = 'mercadolivre' | 'shopee' | 'all';
 
 export interface HubMarketplaceInfo {
   id: HubMarketplaceID;
@@ -260,6 +261,7 @@ export interface HubCatalogSummary {
 
 export interface HubListingMetric {
   id: string;
+  marketplace?: HubMarketplaceID;
   user_product_id?: string;
   seller_sku?: string;
   title: string;
@@ -492,7 +494,7 @@ export interface HubMarketIntelligenceMetrics {
 }
 
 export interface HubStoreMetricsReport {
-  marketplace: HubMarketplaceID;
+  marketplace: HubMarketplaceID | 'all';
   account_key: string;
   generated_at: string;
   period_days: number;

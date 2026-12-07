@@ -14,6 +14,7 @@ import {
   FileText,
   Flame,
   History,
+  Layers,
   Megaphone,
   MessageCircleQuestion,
   Package,
@@ -27,13 +28,24 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import { HubImprovementRecommendation, HubListingMetric, HubStoreMetricsReport } from '../../../../types';
+import {
+  HubImprovementRecommendation,
+  HubListingMetric,
+  HubReportChannelID,
+  HubStoreMetricsReport,
+} from '../../../../types';
 import { api } from '../../../../services/api';
 import { DailyVisitsChartCard } from './marketplace-reports/DailyVisitsChartCard';
 import { BillingSummarySection } from './marketplace-reports/BillingSummarySection';
 import { AdsAndPromotionsSection } from './marketplace-reports/AdsAndPromotionsSection';
 import { MarketIntelligenceSection } from './marketplace-reports/MarketIntelligenceSection';
 import { PostSaleAndReviewsSection } from './marketplace-reports/PostSaleAndReviewsSection';
+import {
+  ChannelBreakdownRow,
+  channelLabel,
+  channelShortLabel,
+  consolidateStoreReports,
+} from './marketplace-reports/consolidateReports';
 
 interface MarketplaceReportsPanelProps {
   tenantId?: number;
@@ -202,11 +214,15 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   onMessage,
 }) => {
   const uid = useId();
-  const [marketplace, setMarketplace] = useState<'mercadolivre' | 'shopee'>('mercadolivre');
+  const [marketplace, setMarketplace] = useState<HubReportChannelID>('mercadolivre');
   const [days, setDays] = useState(30);
   const [maxItems, setMaxItems] = useState(50);
 
   const [report, setReport] = useState<HubStoreMetricsReport | null>(null);
+  const [channelBreakdown, setChannelBreakdown] = useState<ChannelBreakdownRow[]>([]);
+  const [channelSnapshots, setChannelSnapshots] = useState<
+    Record<string, { mercadolivre?: HubStoreMetricsReport; shopee?: HubStoreMetricsReport }>
+  >({});
   const [busy, setBusy] = useState<'overview' | 'download_pdf' | 'preview_pdf' | null>(null);
   const [activeTab, setActiveTab] = useState<ReportTabId>('overview');
   const tabRefs = useRef<Partial<Record<ReportTabId, HTMLButtonElement | null>>>({});
@@ -222,11 +238,32 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   const [attnPage, setAttnPage] = useState(1);
   const [attnPageSize, setAttnPageSize] = useState<number>(10);
 
+  const filterKey = `${days}:${maxItems}`;
+
   useEffect(() => {
     setPerfPage(1);
     setAttnPage(1);
     setActiveTab('overview');
   }, [report]);
+
+  const handleSelectMarketplace = (nextMp: HubReportChannelID) => {
+    setMarketplace(nextMp);
+    const bucket = channelSnapshots[filterKey];
+    if (!bucket) return;
+    if (nextMp === 'all') {
+      if (bucket.mercadolivre && bucket.shopee) {
+        const merged = consolidateStoreReports([bucket.mercadolivre, bucket.shopee], days);
+        setReport(merged.report);
+        setChannelBreakdown(merged.channels);
+      }
+      return;
+    }
+    const cached = bucket[nextMp];
+    if (cached) {
+      setReport(cached);
+      setChannelBreakdown([]);
+    }
+  };
 
   const rankedItems = useMemo<HubListingMetric[]>(() => {
     if (!report) return [];
@@ -268,7 +305,9 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       (item) =>
         item.title.toLowerCase().includes(q) ||
         item.id.toLowerCase().includes(q) ||
-        (item.seller_sku || '').toLowerCase().includes(q)
+        (item.seller_sku || '').toLowerCase().includes(q) ||
+        channelLabel(item.marketplace).toLowerCase().includes(q) ||
+        channelShortLabel(item.marketplace).toLowerCase().includes(q)
     );
   }, [report, perfSearch, perfSort]);
 
@@ -353,19 +392,27 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     if (!report) return [];
     const ordered: HubListingMetric[] = [];
     const seen = new Set<string>();
+    const itemKey = (it: HubListingMetric) => `${it.marketplace || report.marketplace}:${it.id}`;
     for (const item of report.needs_attention || []) {
       ordered.push(item);
-      seen.add(item.id);
+      seen.add(itemKey(item));
     }
     for (const item of report.items || []) {
-      if (!seen.has(item.id) && item.attention_reasons && item.attention_reasons.length > 0) {
+      const k = itemKey(item);
+      if (!seen.has(k) && item.attention_reasons && item.attention_reasons.length > 0) {
         ordered.push(item);
-        seen.add(item.id);
+        seen.add(k);
       }
     }
     const q = attnSearch.trim().toLowerCase();
     return ordered.filter((item) => {
-      if (q && !item.title.toLowerCase().includes(q) && !item.id.toLowerCase().includes(q)) {
+      if (
+        q &&
+        !item.title.toLowerCase().includes(q) &&
+        !item.id.toLowerCase().includes(q) &&
+        !channelLabel(item.marketplace).toLowerCase().includes(q) &&
+        !channelShortLabel(item.marketplace).toLowerCase().includes(q)
+      ) {
         return false;
       }
       if (attnFilter === 'all') return true;
@@ -477,16 +524,78 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     }
   };
 
+  const fetchConsolidatedOverview = async () => {
+    const [mlRes, shRes] = await Promise.allSettled([
+      api.getHubStoreMetrics('mercadolivre', days, maxItems, tenantId),
+      api.getHubStoreMetrics('shopee', days, maxItems, tenantId),
+    ]);
+
+    const collected: HubStoreMetricsReport[] = [];
+    const extraWarnings: string[] = [];
+    const nextBucket: { mercadolivre?: HubStoreMetricsReport; shopee?: HubStoreMetricsReport } = {};
+
+    if (mlRes.status === 'fulfilled') {
+      collected.push(mlRes.value);
+      nextBucket.mercadolivre = mlRes.value;
+    } else {
+      extraWarnings.push(
+        `[Mercado Livre] Não foi possível coletar métricas: ${mlRes.reason?.message || 'conta desconectada ou indisponível.'}`,
+      );
+    }
+
+    if (shRes.status === 'fulfilled') {
+      collected.push(shRes.value);
+      nextBucket.shopee = shRes.value;
+    } else {
+      extraWarnings.push(
+        `[Shopee] Não foi possível coletar métricas: ${shRes.reason?.message || 'conta desconectada ou indisponível.'}`,
+      );
+    }
+
+    if (collected.length === 0) {
+      throw new Error('Não foi possível coletar métricas de nenhum marketplace (Mercado Livre e Shopee falharam).');
+    }
+
+    setChannelSnapshots((prev) => ({
+      ...prev,
+      [filterKey]: {
+        ...(prev[filterKey] || {}),
+        ...nextBucket,
+      },
+    }));
+
+    return consolidateStoreReports(collected, days, extraWarnings);
+  };
+
   const handleLoadOverview = async () => {
     if (!tenantId) return;
     setBusy('overview');
     try {
-      const data = await api.getHubStoreMetrics(marketplace, days, maxItems, tenantId);
-      setReport(data);
-      onMessage({
-        type: 'success',
-        text: `Diagnóstico ${marketplace === 'mercadolivre' ? 'Mercado Livre' : 'Shopee'} atualizado (${data.catalog.analyzed_items} anúncios analisados).`,
-      });
+      if (marketplace === 'all') {
+        const merged = await fetchConsolidatedOverview();
+        setReport(merged.report);
+        setChannelBreakdown(merged.channels);
+        const channelList = merged.channels.map((ch) => ch.label).join(' + ');
+        onMessage({
+          type: 'success',
+          text: `Diagnóstico consolidado atualizado: ${channelList} (${merged.report.catalog.analyzed_items} anúncios analisados).`,
+        });
+      } else {
+        const data = await api.getHubStoreMetrics(marketplace, days, maxItems, tenantId);
+        setReport(data);
+        setChannelBreakdown([]);
+        setChannelSnapshots((prev) => ({
+          ...prev,
+          [filterKey]: {
+            ...(prev[filterKey] || {}),
+            [marketplace]: data,
+          },
+        }));
+        onMessage({
+          type: 'success',
+          text: `Diagnóstico ${marketplace === 'mercadolivre' ? 'Mercado Livre' : 'Shopee'} atualizado (${data.catalog.analyzed_items} anúncios analisados).`,
+        });
+      }
     } catch (err: any) {
       onMessage({ type: 'error', text: err.message || 'Erro ao coletar métricas da loja.' });
     } finally {
@@ -500,9 +609,22 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     try {
       const hasMatchingSnapshot =
         report && report.marketplace === marketplace && report.period_days === days;
-      const result = hasMatchingSnapshot
-        ? await api.renderHubStoreMetricsPDFFromSnapshot(marketplace, report, inline, tenantId)
-        : await api.downloadHubStoreMetricsPDF(marketplace, days, maxItems, inline, tenantId);
+
+      let result: { filename: string };
+      if (marketplace === 'all') {
+        let consolidatedReport = hasMatchingSnapshot ? report : null;
+        if (!consolidatedReport) {
+          const merged = await fetchConsolidatedOverview();
+          setReport(merged.report);
+          setChannelBreakdown(merged.channels);
+          consolidatedReport = merged.report;
+        }
+        result = await api.renderHubStoreMetricsPDFFromSnapshot('all', consolidatedReport, inline, tenantId);
+      } else {
+        result = hasMatchingSnapshot
+          ? await api.renderHubStoreMetricsPDFFromSnapshot(marketplace, report, inline, tenantId)
+          : await api.downloadHubStoreMetricsPDF(marketplace, days, maxItems, inline, tenantId);
+      }
       onMessage({
         type: 'success',
         text: inline
@@ -515,6 +637,13 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       setBusy(null);
     }
   };
+
+  const reportChannelShort =
+    report?.marketplace === 'all'
+      ? 'Canais'
+      : report?.marketplace === 'shopee'
+        ? 'Shopee'
+        : 'ML';
 
   return (
     <div className="space-y-6">
@@ -534,25 +663,27 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Selecionar marketplace do relatório">
             {(
               [
                 { id: 'mercadolivre', label: 'Mercado Livre' },
                 { id: 'shopee', label: 'Shopee' },
+                { id: 'all', label: 'Todos' },
               ] as const
             ).map((mp) => (
               <button
                 key={mp.id}
                 type="button"
                 aria-pressed={marketplace === mp.id}
-                onClick={() => setMarketplace(mp.id)}
-                className={`rounded-xl border px-3.5 py-2 text-xs font-bold transition ${
+                onClick={() => handleSelectMarketplace(mp.id)}
+                className={`relative inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2 text-xs font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 ${
                   marketplace === mp.id
                     ? 'border-cyan-600 bg-cyan-600 text-white shadow-sm dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
                     : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-300'
                 }`}
               >
-                {mp.label}
+                {mp.id === 'all' && <Layers className="h-3.5 w-3.5" aria-hidden="true" />}
+                <span>{mp.label}</span>
               </button>
             ))}
           </div>
@@ -759,6 +890,11 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       Fonte: Faturamento ML (/billing)
                     </span>
                   )}
+                  {report.sales.data_source === 'consolidated' && (
+                    <span className="rounded-full border border-indigo-300 bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800 dark:border-indigo-400/40 dark:bg-indigo-500/15 dark:text-indigo-200">
+                      Consolidado: {channelBreakdown.map((c) => c.label).join(' + ') || 'Todos os canais'}
+                    </span>
+                  )}
                   <span>
                     Anúncios com custo AZ3D vinculado:{' '}
                     <strong className="text-slate-800 dark:text-slate-200">
@@ -810,7 +946,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                    <span>Repasse Líquido (ML)</span>
+                    <span>Repasse Líquido ({reportChannelShort})</span>
                     <Coins className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
                   </div>
                   <p className="mt-2 text-xl font-black tabular-nums text-cyan-700 dark:text-laser-400">
@@ -944,6 +1080,176 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             </section>
           )}
 
+              {/* Channel Breakdown Table (only on Consolidated "Todos" view) */}
+              {report.marketplace === 'all' && channelBreakdown.length > 0 && macroFinancials && (
+                <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
+                  <div className="mb-3 flex flex-col gap-1 sm:flex-row sm:items-center sm:justify-between">
+                    <div>
+                      <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
+                        <Layers className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                        Comparativo Consolidado por Marketplace ({report.period_days} dias)
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Soma das vendas, repasses, taxas e visitas de cada canal no período selecionado.
+                        {macroFinancials.fixedPeriod > 0
+                          ? ` Custos fixos (${currencyBRL(macroFinancials.fixedPeriod, report.sales.currency_id)}) são deduzidos uma única vez no Lucro Líquido Consolidado.`
+                          : ''}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div
+                    tabIndex={0}
+                    role="region"
+                    aria-label="Comparativo consolidado por marketplace"
+                    className="overflow-x-auto rounded-xl border border-slate-200 dark:border-chumbo-800"
+                  >
+                    <table className="min-w-[760px] w-full border-separate border-spacing-0 text-left text-xs">
+                      <caption className="sr-only">
+                        Resumo financeiro e operacional por canal somado no período filtrado
+                      </caption>
+                      <thead className="bg-slate-50 text-[11px] uppercase tracking-wide text-slate-500 dark:bg-chumbo-950 dark:text-slate-400">
+                        <tr>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 font-bold dark:border-chumbo-800">
+                            Canal
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Participação
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Visitas
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Pedidos / Un.
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Faturamento Bruto
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Taxas + Frete
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Repasse Líq.
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Custo Prod.
+                          </th>
+                          <th scope="col" className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800">
+                            Contribuição
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200 dark:divide-chumbo-800">
+                        {channelBreakdown.map((ch) => {
+                          const isML = ch.marketplace === 'mercadolivre';
+                          return (
+                            <tr key={ch.marketplace} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
+                              <th scope="row" className="px-3 py-2.5 font-bold text-slate-900 dark:text-white">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-extrabold ${
+                                      isML
+                                        ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
+                                        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
+                                    }`}
+                                  >
+                                    {channelShortLabel(ch.marketplace)}
+                                  </span>
+                                  <span>{ch.label}</span>
+                                </div>
+                                <div className="mt-0.5 text-[10px] font-normal text-slate-400">
+                                  {ch.nickname} · {ch.activeItems} ativos
+                                </div>
+                              </th>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+                                <div className="font-bold text-slate-800 dark:text-slate-200">
+                                  {ch.revenueSharePct.toFixed(1)}%
+                                </div>
+                                <div className="mt-1 ml-auto h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 dark:bg-chumbo-800">
+                                  <div
+                                    className={`h-full rounded-full ${isML ? 'bg-amber-400' : 'bg-orange-500'}`}
+                                    style={{ width: `${Math.min(100, Math.max(0, ch.revenueSharePct))}%` }}
+                                  />
+                                </div>
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-700 dark:text-slate-300">
+                                {numberBR(ch.visits)}
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">
+                                <div className="font-bold text-slate-900 dark:text-white">{numberBR(ch.paidOrders)} ped.</div>
+                                <div className="text-[10px] text-slate-400">{numberBR(ch.unitsSold)} un.</div>
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-bold text-slate-900 dark:text-white">
+                                {currencyBRL(ch.grossRevenue, report.sales.currency_id)}
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-semibold text-amber-700 dark:text-amber-300">
+                                {ch.marketplaceCosts > 0
+                                  ? `-${currencyBRL(ch.marketplaceCosts, report.sales.currency_id)}`
+                                  : currencyBRL(0, report.sales.currency_id)}
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-bold text-cyan-700 dark:text-laser-400">
+                                {currencyBRL(ch.netRevenue, report.sales.currency_id)}
+                              </td>
+                              <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-700 dark:text-slate-200">
+                                {currencyBRL(ch.productCost, report.sales.currency_id)}
+                              </td>
+                              <td
+                                className={`whitespace-nowrap px-3 py-2.5 text-right tabular-nums font-extrabold ${
+                                  ch.contributionProfit < 0
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                {currencyBRL(ch.contributionProfit, report.sales.currency_id)}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                      <tfoot className="bg-slate-100 text-[11px] font-extrabold text-slate-900 dark:bg-chumbo-950 dark:text-white">
+                        <tr>
+                          <td className="border-t border-slate-300 px-3 py-2.5 dark:border-chumbo-700">
+                            Total Consolidado ({channelBreakdown.length} {channelBreakdown.length === 1 ? 'canal' : 'canais'})
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                            100%
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                            {numberBR(report.traffic.total_visits)}
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                            {numberBR(report.sales.paid_orders)} ped. · {numberBR(report.sales.units_sold)} un.
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                            {currencyBRL(macroFinancials.gross, report.sales.currency_id)}
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums text-amber-700 dark:border-chumbo-700 dark:text-amber-300">
+                            {macroFinancials.mpCosts > 0
+                              ? `-${currencyBRL(macroFinancials.mpCosts, report.sales.currency_id)}`
+                              : currencyBRL(0, report.sales.currency_id)}
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums text-cyan-700 dark:border-chumbo-700 dark:text-laser-400">
+                            {currencyBRL(macroFinancials.netRev, report.sales.currency_id)}
+                          </td>
+                          <td className="border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700">
+                            {currencyBRL(macroFinancials.prodCost, report.sales.currency_id)}
+                          </td>
+                          <td
+                            className={`border-t border-slate-300 px-3 py-2.5 text-right tabular-nums dark:border-chumbo-700 ${
+                              macroFinancials.netProfit < 0
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {currencyBRL(macroFinancials.netRev - macroFinancials.prodCost - macroFinancials.adsCost, report.sales.currency_id)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </section>
+              )}
+
               {/* Daily Visits Interactive Bar Chart */}
               <DailyVisitsChartCard traffic={report.traffic} periodDays={report.period_days} />
 
@@ -1005,7 +1311,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                         setPerfSearch(e.target.value);
                         setPerfPage(1);
                       }}
-                      placeholder="Filtrar por título, MLB ou SKU..."
+                      placeholder="Filtrar por título, código, SKU ou canal..."
                       aria-label="Filtrar anúncios por título, código ou SKU"
                       className="w-full rounded-xl border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 placeholder:text-slate-400 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
                     />
@@ -1065,14 +1371,14 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                         title="Comissão de venda (sale_fee) + frete pago pelo vendedor + descontos do vendedor"
                         className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
                       >
-                        Taxas + Frete ML
+                        Taxas + Frete {reportChannelShort}
                       </th>
                       <th
                         scope="col"
                         title="Receita líquida após descontar comissão, frete do vendedor e descontos do marketplace"
                         className="border-b border-slate-200 px-3 py-2.5 text-right font-bold dark:border-chumbo-800"
                       >
-                        Repasse Líq. ML
+                        Repasse Líq. {reportChannelShort}
                       </th>
                       <th
                         scope="col"
@@ -1108,7 +1414,10 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                           (item.period_revenue > 0 ? (netProfit * 100) / item.period_revenue : 0);
 
                         return (
-                          <tr key={item.id} className="group hover:bg-slate-50/80 dark:hover:bg-chumbo-800/40">
+                          <tr
+                            key={`${item.marketplace || report.marketplace}-${item.id}`}
+                            className="group hover:bg-slate-50/80 dark:hover:bg-chumbo-800/40"
+                          >
                             <td className="max-w-[260px] sm:max-w-[300px] bg-white px-3 py-2 font-semibold text-slate-900 group-hover:bg-slate-50 sm:sticky sm:left-0 sm:z-10 sm:border-r sm:border-slate-200 dark:bg-chumbo-900 dark:text-white dark:group-hover:bg-chumbo-800 dark:sm:border-chumbo-800">
                               {item.permalink ? (
                                 <a
@@ -1127,6 +1436,17 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                 </div>
                               )}
                               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                                {report.marketplace === 'all' && item.marketplace && (
+                                  <span
+                                    className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${
+                                      item.marketplace === 'mercadolivre'
+                                        ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
+                                        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
+                                    }`}
+                                  >
+                                    {channelShortLabel(item.marketplace)}
+                                  </span>
+                                )}
                                 <span>{item.id}</span>
                                 {item.seller_sku && <span className="truncate">· SKU {item.seller_sku}</span>}
                                 {(item.review_count || 0) > 0 && (
@@ -1490,7 +1810,10 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       </tr>
                     ) : (
                       pagedAttentionItems.map((item) => (
-                        <tr key={item.id} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
+                        <tr
+                          key={`${item.marketplace || report.marketplace}-${item.id}`}
+                          className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40"
+                        >
                           <td className="max-w-[260px] sm:max-w-sm px-3 py-2 font-semibold text-slate-900 dark:text-white">
                             {item.permalink ? (
                               <a
@@ -1508,7 +1831,20 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                 {item.title}
                               </div>
                             )}
-                            <div className="font-mono text-[10px] text-slate-400">{item.id}</div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
+                              {report.marketplace === 'all' && item.marketplace && (
+                                <span
+                                  className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${
+                                    item.marketplace === 'mercadolivre'
+                                      ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
+                                      : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
+                                  }`}
+                                >
+                                  {channelShortLabel(item.marketplace)}
+                                </span>
+                              )}
+                              <span>{item.id}</span>
+                            </div>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2">{item.available_quantity}</td>
                           <td className="whitespace-nowrap px-3 py-2">{item.picture_count}</td>

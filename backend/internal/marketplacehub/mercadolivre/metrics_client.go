@@ -514,27 +514,47 @@ func formatUpstreamDetail(status int, rawBody []byte, parsed any) string {
 
 // GetItemPerformance calls GET /item/{item_id}/performance (current quality API replacing discontinued /health).
 func (p *Provider) GetItemPerformance(ctx context.Context, accountKey, itemID string) (*ItemPerformanceResult, error) {
-	path := "/item/" + url.PathEscape(itemID) + "/performance"
-	res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
-	if err != nil {
-		return nil, err
+	return p.GetItemPerformanceWithUserProduct(ctx, accountKey, itemID, "")
+}
+
+// GetItemPerformanceWithUserProduct queries GET /item/{item_id}/performance and, when the listing
+// is migrated to User Products and the item endpoint returns 400/404, falls back to the official
+// GET /user-product/{user_product_id}/performance endpoint.
+func (p *Provider) GetItemPerformanceWithUserProduct(ctx context.Context, accountKey, itemID, userProductID string) (*ItemPerformanceResult, error) {
+	paths := []string{"/item/" + url.PathEscape(itemID) + "/performance"}
+	if upID := strings.TrimSpace(userProductID); upID != "" {
+		paths = append(paths, "/user-product/"+url.PathEscape(upID)+"/performance")
 	}
-	if res.StatusCode == http.StatusNotFound {
-		return nil, nil
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return nil, domain.NewUpstreamError(
+
+	var lastErr error
+	for idx, path := range paths {
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if res.StatusCode == http.StatusNotFound {
+			lastErr = nil
+			continue
+		}
+		if res.StatusCode == http.StatusBadRequest && idx < len(paths)-1 {
+			continue
+		}
+		if res.StatusCode >= 200 && res.StatusCode < 300 {
+			var out ItemPerformanceResult
+			if err := json.Unmarshal(res.RawBody, &out); err != nil {
+				return nil, err
+			}
+			return &out, nil
+		}
+		lastErr = domain.NewUpstreamError(
 			domain.MarketplaceMercadoLivre,
 			res.StatusCode,
-			fmt.Sprintf("Falha ao consultar qualidade (/performance) do anúncio '%s'.", itemID),
+			fmt.Sprintf("Falha ao consultar qualidade (/performance) do anúncio '%s' (%s).", itemID, formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
 			res.JSON,
 		)
 	}
-	var out ItemPerformanceResult
-	if err := json.Unmarshal(res.RawBody, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
+	return nil, lastErr
 }
 
 // GetPurchaseExperience calls GET /reputation/items/{id}/purchase_experience/integrators?locale=pt_BR
@@ -1133,6 +1153,9 @@ type billingDetailRow struct {
 		ItemPrice  float64 `json:"item_price"`
 		OrderID    int64   `json:"order_id"`
 	} `json:"items_info"`
+	DocumentInfo *struct {
+		DocumentID any `json:"document_id"`
+	} `json:"document_info"`
 	MarketplaceInfo *struct {
 		Marketplace string `json:"marketplace"`
 	} `json:"marketplace_info"`
@@ -1162,8 +1185,9 @@ type billingOrdersFetchResult struct {
 // concurrently (ML applies strict preventive HTTP 429 IP rate limiting on /billing endpoints),
 // and lightweight TTL caches follow ML's official recommendation to cache closed billing cycles.
 var (
-	billingRequestMu sync.Mutex
-	lastBillingReqAt time.Time
+	billingRequestMu     sync.Mutex
+	lastBillingReqAt     time.Time
+	billingCooldownUntil = make(map[string]time.Time)
 
 	billingCacheMu      sync.RWMutex
 	billingPeriodsCache = make(map[string]cachedBillingPeriods)
@@ -1341,15 +1365,65 @@ func parseRetryAfterDelay(raw string, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+func (p *Provider) isBillingRateLimited(accountKey string) bool {
+	key := p.billingCachePrefix(accountKey)
+	billingRequestMu.Lock()
+	until, ok := billingCooldownUntil[key]
+	if ok && !time.Now().Before(until) {
+		delete(billingCooldownUntil, key)
+		ok = false
+	}
+	billingRequestMu.Unlock()
+	return ok
+}
+
+func (p *Provider) setBillingCooldown(accountKey string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	key := p.billingCachePrefix(accountKey)
+	billingRequestMu.Lock()
+	if len(billingCooldownUntil) > 200 {
+		now := time.Now()
+		for k, v := range billingCooldownUntil {
+			if !now.Before(v) {
+				delete(billingCooldownUntil, k)
+			}
+		}
+	}
+	billingCooldownUntil[key] = time.Now().Add(d)
+	billingRequestMu.Unlock()
+}
+
 // doBillingJSON executes a serialized Mercado Livre /billing request with gentle inter-request
-// pacing and exponential backoff retries on HTTP 429 (Too Many Requests) and 502/503/504.
+// pacing, bounded retry on transient 429/206/5xx, and a fast-fail cooldown circuit breaker when
+// ML's strict 5 req/min IP quota is exhausted.
 func (p *Provider) doBillingJSON(ctx context.Context, accountKey, path string) (*APIResponse, error) {
+	return p.doBillingJSONWithRetry(ctx, accountKey, path, true)
+}
+
+func (p *Provider) doBillingJSONWithRetry(ctx context.Context, accountKey, path string, allowRetry429 bool) (*APIResponse, error) {
+	if p.isBillingRateLimited(accountKey) {
+		raw := []byte(`{"message":"Rate limit cooldown active for /billing (5 requests per minute)"}`)
+		var parsed any
+		_ = json.Unmarshal(raw, &parsed)
+		return &APIResponse{
+			StatusCode: http.StatusTooManyRequests,
+			RawBody:    raw,
+			JSON:       parsed,
+		}, nil
+	}
+
 	localTest := isLocalTestBaseURL(p.cfg.APIBaseURL)
 	minSpacing := 220 * time.Millisecond
-	backoffs := []time.Duration{650 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}
+	backoffs := []time.Duration{650 * time.Millisecond, 1500 * time.Millisecond}
+	retry429Delay := 1200 * time.Millisecond
+	cooldownDur := 25 * time.Second
 	if localTest {
 		minSpacing = 0
-		backoffs = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
+		backoffs = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+		retry429Delay = 10 * time.Millisecond
+		cooldownDur = 150 * time.Millisecond
 	}
 
 	var lastRes *APIResponse
@@ -1384,9 +1458,36 @@ func (p *Provider) doBillingJSON(ctx context.Context, accountKey, path string) (
 			return nil, lastErr
 		}
 		lastRes = res
+
+		// ML /billing enforces a strict 5 requests/minute token bucket. Allow at most 1 short
+		// retry for a transient boundary hit, then trip the circuit breaker immediately so
+		// remaining billing calls fail fast instead of burning 40+ seconds in retry loops.
+		if res.StatusCode == http.StatusTooManyRequests {
+			if !allowRetry429 || attempt >= 1 {
+				p.setBillingCooldown(accountKey, cooldownDur)
+				if !localTest {
+					log.Printf("ml_billing_rate_limited: path=%s cooldown=%s", path, cooldownDur)
+				}
+				return res, nil
+			}
+			if !localTest {
+				log.Printf("ml_billing_retry: path=%s status=429 attempt=%d", path, attempt+1)
+			}
+			delay := retry429Delay
+			if !localTest {
+				delay = parseRetryAfterDelay(res.RetryAfter, delay)
+				if delay > 2*time.Second {
+					delay = 2 * time.Second
+				}
+			}
+			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+				return nil, sleepErr
+			}
+			continue
+		}
+
 		isPartial206 := res.StatusCode == http.StatusPartialContent
-		retryable := res.StatusCode == http.StatusTooManyRequests ||
-			res.StatusCode == http.StatusBadGateway ||
+		retryable := res.StatusCode == http.StatusBadGateway ||
 			res.StatusCode == http.StatusServiceUnavailable ||
 			res.StatusCode == http.StatusGatewayTimeout ||
 			(isPartial206 && attempt < 2)
@@ -1396,11 +1497,7 @@ func (p *Provider) doBillingJSON(ctx context.Context, accountKey, path string) (
 		if !localTest {
 			log.Printf("ml_billing_retry: path=%s status=%d attempt=%d", path, res.StatusCode, attempt+1)
 		}
-		delay := backoffs[attempt]
-		if !localTest {
-			delay = parseRetryAfterDelay(res.RetryAfter, delay)
-		}
-		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+		if sleepErr := sleepWithContext(ctx, backoffs[attempt]); sleepErr != nil {
 			return nil, sleepErr
 		}
 	}
@@ -1531,12 +1628,17 @@ func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
 	}
 
 	periodStatusByKey := make(map[string]string, len(periods))
+	periodAmountByKey := make(map[string]float64, len(periods))
 	for _, pm := range periods {
 		periodStatusByKey[pm.Key] = pm.Status
+		periodAmountByKey[pm.Key] = pm.Amount
 	}
 
-	// 2. Fetch BILL details (and optional CREDIT_NOTE bonified charge IDs) strictly sequentially
-	// per period using ML's recommended from_id pagination + 429/206 retry/backoff + CLOSED cache.
+	// 2. Fetch BILL details strictly sequentially per period using ML's recommended from_id
+	// pagination + bounded retry + CLOSED cache. Because ML enforces a hard 5 requests/minute
+	// quota on /billing and BILL details already include BONUS_ON_BILL / BONUS cancellation
+	// markers (and for MLB mirror CREDIT_NOTE rows), only fall back to CREDIT_NOTE when BILL
+	// transiently returns 0 rows on a period known to have billed charges.
 	var allRows []billingDetailRow
 	bonifiedDetailIDs := make(map[int64]bool)
 	seenDetailIDs := make(map[int64]bool)
@@ -1545,8 +1647,12 @@ func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
 
 	for _, key := range periodKeys {
 		isOptional := optionalKeys[key]
+		if isOptional && p.isBillingRateLimited(accountKey) {
+			continue
+		}
 		periodStatus := periodStatusByKey[key]
-		rows, truncated, err := p.fetchBillingPeriodDetails(ctx, accountKey, key, "BILL", periodStatus)
+		expectRows := !isOptional && periodAmountByKey[key] > 0
+		rows, truncated, err := p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, key, "BILL", periodStatus, expectRows, !isOptional)
 		if err != nil {
 			if isOptional {
 				continue
@@ -1580,13 +1686,13 @@ func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
 			allRows = append(allRows, r)
 		}
 
-		// Skip CREDIT_NOTE call on empty optional open-cycle probes to save billing quota.
-		if isOptional && len(rows) == 0 {
+		// Only call CREDIT_NOTE if BILL unexpectedly returned 0 rows on a non-empty billed cycle
+		// (recovers from transient empty BILL responses without burning 5 req/min quota normally).
+		if isOptional || len(rows) > 0 || !expectRows || p.isBillingRateLimited(accountKey) {
 			continue
 		}
 
-		// Best-effort fetch of credit notes to identify charges refunded/canceled on credit notes.
-		if cnRows, _, cnErr := p.fetchBillingPeriodDetails(ctx, accountKey, key, "CREDIT_NOTE", periodStatus); cnErr == nil {
+		if cnRows, _, cnErr := p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, key, "CREDIT_NOTE", periodStatus, false, false); cnErr == nil {
 			for _, r := range cnRows {
 				if bonID := int64Val(r.ChargeInfo.ChargeBonifiedID); bonID > 0 {
 					bonifiedDetailIDs[bonID] = true
@@ -1646,8 +1752,9 @@ func resolveBillingPeriodKeysFromMeta(periods []billingPeriodMeta, fromUTC, toUT
 	}
 
 	// If the latest official billing cycle already closed before today (e.g., closed on the 6th
-	// and today is the 7th), optionally probe the next monthly cycle key for any new sales today.
-	if len(overlapping) > 0 && !latestEnd.IsZero() && !latestKeyTime.IsZero() {
+	// and today is the 7th), optionally probe the next monthly cycle key for any new sales today,
+	// as long as total overlapping periods stay within ML's 5 requests/minute /billing budget.
+	if len(overlapping) > 0 && len(overlapping) <= 3 && !latestEnd.IsZero() && !latestKeyTime.IsZero() {
 		todayFloor := time.Date(toUTC.Year(), toUTC.Month(), toUTC.Day(), 0, 0, 0, 0, time.UTC)
 		if latestEnd.Before(todayFloor) {
 			nextKey := time.Date(latestKeyTime.Year(), latestKeyTime.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0).Format("2006-01-02")
@@ -1668,6 +1775,10 @@ func resolveBillingPeriodKeysFromMeta(periods []billingPeriodMeta, fromUTC, toUT
 }
 
 func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, periodKey, docType, periodStatus string) ([]billingDetailRow, bool, error) {
+	return p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, periodKey, docType, periodStatus, false, true)
+}
+
+func (p *Provider) fetchBillingPeriodDetailsWithOpts(ctx context.Context, accountKey, periodKey, docType, periodStatus string, expectRows, allowRetry429 bool) ([]billingDetailRow, bool, error) {
 	if cached, ok := p.getCachedBillingDetails(accountKey, periodKey, docType); ok {
 		return cached, false, nil
 	}
@@ -1696,12 +1807,12 @@ func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, pe
 		q.Set("order_by", "ASC")
 
 		path := fmt.Sprintf("/billing/integration/periods/key/%s/group/ML/details?%s", url.PathEscape(periodKey), q.Encode())
-		res, err := p.doBillingJSON(ctx, accountKey, path)
+		res, err := p.doBillingJSONWithRetry(ctx, accountKey, path, allowRetry429)
 		if err != nil {
 			return out, truncated, err
 		}
 		if res.StatusCode == http.StatusNotFound {
-			if strings.EqualFold(strings.TrimSpace(periodStatus), "CLOSED") {
+			if !expectRows {
 				p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, nil)
 			}
 			return out, false, nil
@@ -1766,7 +1877,7 @@ func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, pe
 		log.Printf("ml_billing_details: period=%s doc=%s status=%s rows=%d total=%d pages=%d truncated=%v partial206=%v",
 			periodKey, docType, periodStatus, len(out), lastTotal, pagesFetched, truncated, partial206)
 	}
-	if !truncated && !partial206 {
+	if !truncated && !partial206 && (len(out) > 0 || !expectRows) {
 		p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, out)
 	}
 	return out, truncated, nil

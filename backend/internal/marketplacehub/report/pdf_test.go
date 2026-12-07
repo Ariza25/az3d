@@ -197,4 +197,16 @@ func TestGenerateStoreMetricsPDF_ProducesValidMultiSectionPDF(t *testing.T) {
 	if len(pdfBytes) < 4000 {
 		t.Fatalf("unexpectedly small PDF output: %d bytes", len(pdfBytes))
 	}
+
+	// Consolidated "all" marketplace snapshot must also render a valid PDF.
+	sample.Marketplace = domain.MarketplaceAll
+	sample.Seller.Nickname = "AZ3D_ML + AZ3D_Shopee"
+	sample.Seller.ReputationLabel = "Consolidado (2 canais)"
+	allPDF, err := GenerateStoreMetricsPDF(sample)
+	if err != nil {
+		t.Fatalf("GenerateStoreMetricsPDF (all) failed: %v", err)
+	}
+	if !bytes.HasPrefix(allPDF, []byte("%PDF-")) || len(allPDF) < 4000 {
+		t.Fatalf("invalid consolidated PDF output (len=%d)", len(allPDF))
+	}
 }

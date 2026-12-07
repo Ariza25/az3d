@@ -13,6 +13,7 @@ const (
 	MarketplaceMercadoLivre MarketplaceID = "mercadolivre"
 	MarketplaceShopee       MarketplaceID = "shopee"
 	MarketplaceAmazon       MarketplaceID = "amazon"
+	MarketplaceAll          MarketplaceID = "all"
 )
 
 // MarketplaceInfo describes an adapter's status and capabilities.

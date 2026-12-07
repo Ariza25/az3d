@@ -363,7 +363,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		}
 	}
 
-	// 5. Enrich analyzed items concurrently (bounded to 5 workers) with visits, /performance,
+	// 5. Enrich analyzed items concurrently (bounded to 8 workers) with visits, /performance,
 	// /purchase_experience, /sale_price, /listing_prices (cached), and /reviews/item,
 	// while also fetching Category Market Intelligence concurrently.
 	var marketIntel *domain.MarketIntelligenceMetrics
@@ -465,7 +465,7 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 	if len(items) == 0 {
 		return nil
 	}
-	const maxWorkers = 5
+	const maxWorkers = 8
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
 	var warnOncePerf, warnOnceVisits, warnOnceExp sync.Once
@@ -498,6 +498,9 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 	var collectedReviews []domain.ProductReviewHighlight
 
 	for i := range items {
+		if ctx.Err() != nil {
+			break
+		}
 		idx := i
 		wg.Add(1)
 		sem <- struct{}{}
@@ -516,16 +519,19 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 				})
 			}
 
-			// Official quality score & pending actions (/item/{id}/performance).
-			if perf, err := p.GetItemPerformance(ctx, accountKey, it.ID); err == nil && perf != nil {
-				score := round2(perf.Score)
-				it.QualityScore = &score
-				it.QualityLevel = firstNonEmpty(perf.LevelWording, perf.Level)
-				it.PendingActions = extractPendingPerformanceActions(perf)
-			} else if err != nil {
-				warnOncePerf.Do(func() {
-					addWarn("Alguns anúncios não retornaram score de qualidade (/item/{id}/performance): " + err.Error())
-				})
+			// Official quality score & pending actions (/item/{id}/performance with /user-product/{id}/performance fallback).
+			// Closed/paused listings sold in the window may not have an active performance score in ML.
+			if it.Status == "" || strings.EqualFold(it.Status, "active") {
+				if perf, err := p.GetItemPerformanceWithUserProduct(ctx, accountKey, it.ID, it.UserProductID); err == nil && perf != nil {
+					score := round2(perf.Score)
+					it.QualityScore = &score
+					it.QualityLevel = firstNonEmpty(perf.LevelWording, perf.Level)
+					it.PendingActions = extractPendingPerformanceActions(perf)
+				} else if err != nil {
+					warnOncePerf.Do(func() {
+						addWarn("Alguns anúncios não retornaram score de qualidade (/item/{id}/performance): " + err.Error())
+					})
+				}
 			}
 
 			// Active promotional price (/items/{id}/sale_price?context=channel_marketplace).

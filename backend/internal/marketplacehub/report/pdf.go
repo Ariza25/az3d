@@ -79,9 +79,12 @@ func GenerateStoreMetricsPDF(r domain.StoreMetricsReport) ([]byte, error) {
 	drawKPICards(pdf, tr, r)
 
 	pdf.Ln(6)
-	if r.Marketplace == domain.MarketplaceShopee {
+	switch r.Marketplace {
+	case domain.MarketplaceShopee:
 		drawSectionTitle(pdf, tr, "2. Saúde da Conta (Limites Oficiais Shopee Brasil)")
-	} else {
+	case domain.MarketplaceAll:
+		drawSectionTitle(pdf, tr, "2. Saúde Consolidada das Contas (Multi-Marketplace)")
+	default:
 		drawSectionTitle(pdf, tr, "2. Saúde da Reputação (Limites Oficiais MLB)")
 	}
 	drawReputationSection(pdf, tr, r)
@@ -156,10 +159,12 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	setFill(pdf, colNavy)
 	pdf.RoundedRect(x, y, w, h, 2.5, "1234", "F")
 
-	// Marketplace accent bar at bottom of banner (Yellow for ML, Orange-Red for Shopee)
+	// Marketplace accent bar at bottom of banner (Yellow for ML, Orange-Red for Shopee, Blue for All)
 	accentBar := colYellow
 	if r.Marketplace == domain.MarketplaceShopee {
 		accentBar = colShopee
+	} else if r.Marketplace == domain.MarketplaceAll {
+		accentBar = colBlue
 	}
 	setFill(pdf, accentBar)
 	pdf.Rect(x, y+h-2.2, w, 2.2, "F")
@@ -177,6 +182,8 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	defaultRegion := "MLB"
 	if r.Marketplace == domain.MarketplaceShopee {
 		idLbl, regionLbl, defaultRegion = "Shop ID", "Região", "BR"
+	} else if r.Marketplace == domain.MarketplaceAll {
+		idLbl, regionLbl, defaultRegion = "Canais", "Região", "BR"
 	}
 	metaLine := fmt.Sprintf("Loja: %s  |  %s: %s  |  %s: %s", storeName, idLbl, fallbackStr(r.Seller.UserID, "-"), regionLbl, fallbackStr(r.Seller.SiteID, defaultRegion))
 	pdf.CellFormat(122, 5, tr(metaLine), "", 1, "L", false, 0, "")
@@ -196,6 +203,8 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	pillHeading := "REPUTAÇÃO"
 	if r.Marketplace == domain.MarketplaceShopee {
 		pillHeading = "SAÚDE DA CONTA"
+	} else if r.Marketplace == domain.MarketplaceAll {
+		pillHeading = "CONSOLIDADO"
 	}
 	pdf.SetXY(pillX+2, pillY+2.5)
 	pdf.SetFont("Helvetica", "B", 7.5)
@@ -361,6 +370,13 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 		costSub = fmt.Sprintf("Fixos (%dd): %s | Cob.: %.0f%%", maxInt(r.PeriodDays, 30), formatBRLShort(r.Sales.FixedCostsPeriod), r.Sales.CostCoveragePct)
 	}
 
+	netRevLabel := "REPASSE LÍQUIDO (ML)"
+	if r.Marketplace == domain.MarketplaceShopee {
+		netRevLabel = "REPASSE LÍQUIDO (SHOPEE)"
+	} else if r.Marketplace == domain.MarketplaceAll {
+		netRevLabel = "REPASSE LÍQUIDO (CANAIS)"
+	}
+
 	finCards := []struct {
 		label  string
 		value  string
@@ -374,7 +390,7 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 			accent: colAmber,
 		},
 		{
-			label:  "REPASSE LÍQUIDO (ML)",
+			label:  netRevLabel,
 			value:  formatBRL(netRev),
 			sub:    fmt.Sprintf("%.1f%% do bruto | RPV: %s", r.Sales.NetRevenuePct, formatBRLShort(r.Sales.RevenuePerVisit)),
 			accent: colBlue,
@@ -1319,6 +1335,8 @@ func marketplaceDisplayName(mp domain.MarketplaceID) string {
 		return "Shopee"
 	case domain.MarketplaceAmazon:
 		return "Amazon"
+	case domain.MarketplaceAll:
+		return "Todos os Marketplaces"
 	default:
 		return "Mercado Livre"
 	}

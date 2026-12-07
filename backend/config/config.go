@@ -122,7 +122,7 @@ func LoadConfig() *Config {
 		SMTPPassword:               getEnv("SMTP_PASSWORD", ""),
 		SMTPFrom:                   getEnv("SMTP_FROM", "AZ3D Studio <nao-responda@az3dstudio.com.br>"),
 		SMTPTLSMode:                strings.ToLower(getEnv("SMTP_TLS_MODE", "starttls")),
-		HTTPWriteTimeout:           getEnvInt("HTTP_WRITE_TIMEOUT", 15),
+		HTTPWriteTimeout:           getEnvInt("HTTP_WRITE_TIMEOUT", 180),
 	}
 	cfg.validate()
 	return cfg

@@ -660,6 +660,20 @@ func (h *MarketplaceHubHandler) ShopeeRenderMetricsPDF(c *gin.Context) {
 	writeHubMetricsPDF(c, metrics)
 }
 
+// POST /api/admin/marketplace-hub/all/metrics/report.pdf
+func (h *MarketplaceHubHandler) AllRenderMetricsPDF(c *gin.Context) {
+	var metrics hubdomain.StoreMetricsReport
+	if err := decodeHubJSON(c, &metrics); err != nil {
+		writeHubError(c, err)
+		return
+	}
+	metrics.Marketplace = hubdomain.MarketplaceAll
+	if metrics.GeneratedAt.IsZero() {
+		metrics.GeneratedAt = time.Now().UTC()
+	}
+	writeHubMetricsPDF(c, metrics)
+}
+
 // =============================================================================
 // Amazon SP-API Helpers
 // =============================================================================
@@ -741,6 +755,8 @@ func writeHubMetricsPDF(c *gin.Context, metrics hubdomain.StoreMetricsReport) {
 	mpSlug := string(metrics.Marketplace)
 	if mpSlug == "" {
 		mpSlug = "mercadolivre"
+	} else if mpSlug == string(hubdomain.MarketplaceAll) {
+		mpSlug = "consolidado"
 	}
 	dateTag := metrics.GeneratedAt.UTC().Format("2006-01-02")
 	filename := fmt.Sprintf("relatorio-%s-%s-%s.pdf", mpSlug, slug, dateTag)

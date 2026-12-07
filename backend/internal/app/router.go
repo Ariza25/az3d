@@ -213,6 +213,7 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 			hub.GET("/shopee/metrics/overview", h.MarketplaceHub.ShopeeMetricsOverview)
 			hub.GET("/shopee/metrics/report.pdf", h.MarketplaceHub.ShopeeMetricsReportPDF)
 			hub.POST("/shopee/metrics/report.pdf", h.MarketplaceHub.ShopeeRenderMetricsPDF)
+			hub.POST("/all/metrics/report.pdf", h.MarketplaceHub.AllRenderMetricsPDF)
 
 			hub.POST("/amazon/parse-url", h.MarketplaceHub.AmazonParseURL)
 			hub.GET("/amazon/listings/:sku", h.MarketplaceHub.AmazonGetListing)

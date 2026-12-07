@@ -53,12 +53,17 @@ func (a *App) StartBackgroundJobs(ctx context.Context) {
 func (a *App) Run(ctx context.Context) error {
 	a.StartBackgroundJobs(ctx)
 
+	writeTimeout := 180 * time.Second
+	if a.Config != nil && a.Config.HTTPWriteTimeout >= 60 {
+		writeTimeout = time.Duration(a.Config.HTTPWriteTimeout) * time.Second
+	}
+
 	addr := fmt.Sprintf(":%s", a.Config.Port)
 	server := &http.Server{
 		Addr:         addr,
 		Handler:      a.Router,
 		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		WriteTimeout: writeTimeout,
 		IdleTimeout:  120 * time.Second,
 	}
 

@@ -679,11 +679,13 @@ func TestSearchOrdersFromBillingPeriods_Retries429AndReconcilesDRE(t *testing.T)
 						"charge_info":      map[string]any{"detail_id": 1001, "creation_date_time": sale1, "transaction_detail": "Cobrança por vender", "debited_from_operation": "YES", "detail_amount": 15.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
 						"sales_info":       []map[string]any{{"order_id": 8001, "sale_date_time": sale1, "transaction_amount": 100.0}},
 						"items_info":       []map[string]any{{"item_id": "MLB1", "item_title": "Item 1", "item_amount": 1, "item_price": 100.0, "order_id": 8001}},
+						"document_info":    map[string]any{"document_id": 900101},
 						"marketplace_info": map[string]any{"marketplace": "CORE"},
 						"currency_info":    map[string]any{"currency_id": "BRL"},
 					},
 					{
 						"charge_info":      map[string]any{"detail_id": 1002, "creation_date_time": sale1, "transaction_detail": "Campanhas Product Ads", "debited_from_operation": "YES", "detail_amount": 25.0, "detail_type": "CHARGE", "detail_sub_type": "PADS"},
+						"document_info":    map[string]any{"document_id": 900102},
 						"marketplace_info": map[string]any{"marketplace": "CORE"},
 						"currency_info":    map[string]any{"currency_id": "BRL"},
 					},
@@ -706,6 +708,7 @@ func TestSearchOrdersFromBillingPeriods_Retries429AndReconcilesDRE(t *testing.T)
 						"charge_info":      map[string]any{"detail_id": 2001, "creation_date_time": sale2, "transaction_detail": "Cobrança por vender", "debited_from_operation": "YES", "detail_amount": 12.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
 						"sales_info":       []map[string]any{{"order_id": 8002, "sale_date_time": sale2, "transaction_amount": 80.0}},
 						"items_info":       []map[string]any{{"item_id": "MLB2", "item_title": "Item 2", "item_amount": 1, "item_price": 80.0, "order_id": 8002}},
+						"document_info":    map[string]any{"document_id": 900201},
 						"marketplace_info": map[string]any{"marketplace": "CORE"},
 						"currency_info":    map[string]any{"currency_id": "BRL"},
 					},
@@ -723,6 +726,7 @@ func TestSearchOrdersFromBillingPeriods_Retries429AndReconcilesDRE(t *testing.T)
 						"charge_info":      map[string]any{"detail_id": 3001, "creation_date_time": sale3, "transaction_detail": "Cobrança por Mercado Envios", "debited_from_operation": "YES", "detail_amount": 18.0, "detail_type": "CHARGE", "detail_sub_type": "CXD"},
 						"sales_info":       []map[string]any{{"order_id": 8003, "sale_date_time": sale3, "transaction_amount": 60.0}},
 						"items_info":       []map[string]any{{"item_id": "MLB3", "item_title": "Item 3", "item_amount": 1, "item_price": 60.0, "order_id": 8003}},
+						"document_info":    map[string]any{"document_id": 900301},
 						"marketplace_info": map[string]any{"marketplace": "SHIPPING"},
 						"currency_info":    map[string]any{"currency_id": "BRL"},
 					},
@@ -776,8 +780,19 @@ func TestSearchOrdersFromBillingPeriods_Retries429AndReconcilesDRE(t *testing.T)
 	if summary.TotalPaid != 230.0 || summary.TotalDebt != 20.0 {
 		t.Errorf("expected CLOSED periods paid=230.00 debt=20.00, got paid=%.2f debt=%.2f", summary.TotalPaid, summary.TotalDebt)
 	}
-	if summary.DocumentsCount != 6 {
-		t.Errorf("expected DocumentsCount=6 across 3 periods, got %d", summary.DocumentsCount)
+	if summary.DocumentsCount != 4 {
+		t.Errorf("expected DocumentsCount=4 reconciled from document_info without extra /documents calls, got %d", summary.DocumentsCount)
+	}
+	for reqKey, count := range attempts {
+		if strings.Contains(reqKey, "document_type=CREDIT_NOTE") && count > 0 {
+			t.Errorf("should not make redundant CREDIT_NOTE call when BILL returned rows: %s (%d)", reqKey, count)
+		}
+		if strings.Contains(reqKey, "/summary/details") && count > 0 {
+			t.Errorf("should not call /summary/details when RowsByPeriod is already populated: %s (%d)", reqKey, count)
+		}
+		if strings.Contains(reqKey, "/documents") && count > 0 {
+			t.Errorf("should not call /documents when RowsByPeriod is already populated: %s (%d)", reqKey, count)
+		}
 	}
 }
 
@@ -876,5 +891,146 @@ func TestFetchBillingPeriodDetails_Retries206PaginatesByTotalAndCachesClosed(t *
 	}
 	if page1Hits != 2 || page2Hits != 1 {
 		t.Fatalf("expected cache hit with no extra upstream calls, got page1=%d page2=%d", page1Hits, page2Hits)
+	}
+}
+
+func TestBillingCircuitBreaker_ShortCircuitsPersistent429AndEmptyBillFallback(t *testing.T) {
+	now := time.Now().UTC()
+	sale1 := now.AddDate(0, 0, -5).Format("2006-01-02T15:04:05")
+	p1Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+	p2Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -1, 0).Format("2006-01-02")
+	p3Key := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, -2, 0).Format("2006-01-02")
+
+	var p2Hits, p3Hits, summaryHits, docHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/billing/integration/monthly/periods":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"key":           p1Key,
+						"amount":        90.0,
+						"unpaid_amount": 0.0,
+						"period_status": "CLOSED",
+						"period":        map[string]any{"date_from": now.AddDate(0, 0, -25).Format("2006-01-02"), "date_to": now.Format("2006-01-02")},
+					},
+					{
+						"key":           p2Key,
+						"amount":        70.0,
+						"unpaid_amount": 0.0,
+						"period_status": "CLOSED",
+						"period":        map[string]any{"date_from": now.AddDate(0, 0, -55).Format("2006-01-02"), "date_to": now.AddDate(0, 0, -26).Format("2006-01-02")},
+					},
+					{
+						"key":           p3Key,
+						"amount":        40.0,
+						"unpaid_amount": 0.0,
+						"period_status": "CLOSED",
+						"period":        map[string]any{"date_from": now.AddDate(0, 0, -85).Format("2006-01-02"), "date_to": now.AddDate(0, 0, -56).Format("2006-01-02")},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p1Key + "/group/ML/details":
+			// Simulate transient empty BILL on a period with amount > 0 -> must fall back to CREDIT_NOTE.
+			if r.URL.Query().Get("document_type") == "BILL" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"last_id": 0, "total": 0, "results": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 7001,
+				"total":   1,
+				"results": []map[string]any{
+					{
+						"charge_info":      map[string]any{"detail_id": 7001, "creation_date_time": sale1, "transaction_detail": "Cobrança por vender", "debited_from_operation": "YES", "detail_amount": 10.0, "detail_type": "CHARGE", "detail_sub_type": "CV"},
+						"sales_info":       []map[string]any{{"order_id": 9901, "sale_date_time": sale1, "transaction_amount": 90.0}},
+						"items_info":       []map[string]any{{"item_id": "MLB9", "item_title": "Item 9", "item_amount": 1, "item_price": 90.0, "order_id": 9901}},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + p2Key + "/group/ML/details":
+			p2Hits++
+			http.Error(w, `{"message":"Rate limit exceeded: 5 requests per minute. Available tokens: 0"}`, http.StatusTooManyRequests)
+		case "/billing/integration/periods/key/" + p3Key + "/group/ML/details":
+			p3Hits++
+			http.Error(w, `{"message":"Rate limit exceeded: 5 requests per minute. Available tokens: 0"}`, http.StatusTooManyRequests)
+		default:
+			if strings.HasSuffix(r.URL.Path, "/summary/details") {
+				summaryHits++
+			} else if strings.HasSuffix(r.URL.Path, "/documents") {
+				docHits++
+			}
+			http.Error(w, `{"message":"Rate limit exceeded"}`, http.StatusTooManyRequests)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	ctx := context.Background()
+	from := now.AddDate(0, 0, -90)
+
+	periods, err := p.fetchBillingMonthlyPeriods(ctx, "default")
+	if err != nil {
+		t.Fatalf("fetchBillingMonthlyPeriods failed: %v", err)
+	}
+	bRes, err := p.searchOrdersFromBillingPeriodsWithMeta(ctx, "default", "MLB", from, now, periods)
+	if err != nil {
+		t.Fatalf("searchOrdersFromBillingPeriodsWithMeta failed: %v", err)
+	}
+	if len(bRes.Orders) != 1 || bRes.Orders[0].ID != 9901 {
+		t.Fatalf("expected CREDIT_NOTE fallback to recover order 9901, got %+v", bRes.Orders)
+	}
+	if p2Hits != 2 {
+		t.Errorf("expected at most 2 upstream hits (initial + 1 retry) before tripping circuit breaker, got p2Hits=%d", p2Hits)
+	}
+	if p3Hits != 0 {
+		t.Errorf("expected circuit breaker to short-circuit p3 without upstream HTTP call, got p3Hits=%d", p3Hits)
+	}
+
+	// Empty BILL for p1Key (amount > 0) must NOT have been cached.
+	if _, cached := p.getCachedBillingDetails("default", p1Key, "BILL"); cached {
+		t.Errorf("expected empty BILL response for period with amount > 0 NOT to be cached")
+	}
+
+	summary, partialDRE, err := p.buildBillingSummaryFromPeriods(ctx, "default", "MLB", from, now, periods, bRes.RowsByPeriod)
+	if err != nil {
+		t.Fatalf("buildBillingSummaryFromPeriods failed: %v", err)
+	}
+	if summaryHits != 0 || docHits != 0 {
+		t.Errorf("expected 0 /summary/details and /documents calls while circuit breaker is active, got summary=%d doc=%d", summaryHits, docHits)
+	}
+	if summary.SaleFees != 10.0 || len(partialDRE) != 2 {
+		t.Errorf("expected p1 reconciled (SaleFees=10.0) and 2 partial periods, got saleFees=%.2f partial=%v", summary.SaleFees, partialDRE)
+	}
+}
+
+func TestGetItemPerformanceWithUserProductFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/item/MLB5376845023/performance":
+			http.Error(w, `{"message":"Not found item performance"}`, http.StatusNotFound)
+		case "/user-product/MLBU395977691/performance":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"entity_type": "USER_PRODUCT",
+				"entity_id":   "MLBU395977691",
+				"score":       84.5,
+				"level":       "Profissional",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	perf, err := p.GetItemPerformanceWithUserProduct(context.Background(), "default", "MLB5376845023", "MLBU395977691")
+	if err != nil {
+		t.Fatalf("expected user-product fallback to succeed, got err=%v", err)
+	}
+	if perf == nil || perf.Score != 84.5 || perf.Level != "Profissional" {
+		t.Fatalf("unexpected performance payload: %+v", perf)
 	}
 }

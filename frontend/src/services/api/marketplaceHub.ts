@@ -262,7 +262,7 @@ export const marketplaceHubApi = {
   },
 
   renderHubStoreMetricsPDFFromSnapshot: async (
-    marketplace: 'mercadolivre' | 'shopee',
+    marketplace: 'mercadolivre' | 'shopee' | 'all',
     report: HubStoreMetricsReport,
     inline = false,
     tenantId?: number,
@@ -275,6 +275,7 @@ export const marketplaceHubApi = {
         body: JSON.stringify(report),
       },
     );
-    return handlePdfResponse(res, `relatorio-${marketplace}.pdf`, inline);
+    const fallbackName = marketplace === 'all' ? 'relatorio-consolidado.pdf' : `relatorio-${marketplace}.pdf`;
+    return handlePdfResponse(res, fallbackName, inline);
   },
 };
