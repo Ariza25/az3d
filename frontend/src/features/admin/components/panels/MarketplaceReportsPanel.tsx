@@ -597,6 +597,11 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       Fonte: pedidos sincronizados AZ3D
                     </span>
                   )}
+                  {report.sales.data_source === 'ml_billing_api' && (
+                    <span className="rounded-full border border-cyan-300 bg-cyan-50 px-2 py-0.5 font-semibold text-cyan-800 dark:border-laser-400/40 dark:bg-laser-400/10 dark:text-laser-300">
+                      Fonte: Faturamento ML (/billing)
+                    </span>
+                  )}
                   <span>
                     Anúncios com custo AZ3D vinculado:{' '}
                     <strong className="text-slate-800 dark:text-slate-200">

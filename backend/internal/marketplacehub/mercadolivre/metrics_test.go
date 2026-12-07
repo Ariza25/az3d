@@ -448,3 +448,169 @@ func TestDiagnoseAppPermissions(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchOrdersFromBillingPeriods(t *testing.T) {
+	now := time.Now().UTC()
+	recentSale := now.AddDate(0, 0, -4).Format("2006-01-02T15:04:05")
+	periodKey := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC).Format("2006-01-02")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/billing/integration/monthly/periods":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"results": []map[string]any{
+					{
+						"key": periodKey,
+						"period": map[string]any{
+							"date_from": now.AddDate(0, 0, -25).Format("2006-01-02"),
+							"date_to":   now.AddDate(0, 0, 5).Format("2006-01-02"),
+						},
+					},
+				},
+			})
+		case "/billing/integration/periods/key/" + periodKey + "/group/ML/details":
+			if r.URL.Query().Get("document_type") == "CREDIT_NOTE" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"last_id": 0, "results": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"last_id": 5004,
+				"results": []map[string]any{
+					// Order 7001: sale fee CV (12.50)
+					{
+						"charge_info": map[string]any{
+							"detail_id":              5001,
+							"creation_date_time":     recentSale,
+							"transaction_detail":     "Cobrança por vender",
+							"debited_from_operation": "YES",
+							"detail_amount":          12.50,
+							"detail_type":            "CHARGE",
+							"detail_sub_type":        "CV",
+						},
+						"sales_info": []map[string]any{
+							{
+								"order_id":           7001,
+								"sale_date_time":     recentSale,
+								"transaction_amount": 64.90,
+							},
+						},
+						"items_info": []map[string]any{
+							{
+								"item_id":     "MLB7700551202",
+								"item_title":  "Kit Vasos Decorativos",
+								"item_type":   "gold_special",
+								"item_amount": 1,
+								"item_price":  64.90,
+								"order_id":    7001,
+							},
+						},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+					// Order 7001: seller shipping CXD (8.90) — must NOT duplicate item qty/revenue!
+					{
+						"charge_info": map[string]any{
+							"detail_id":              5002,
+							"creation_date_time":     recentSale,
+							"transaction_detail":     "Cobrança por Mercado Envios",
+							"debited_from_operation": "YES",
+							"detail_amount":          8.90,
+							"detail_type":            "CHARGE",
+							"detail_sub_type":        "CXD",
+						},
+						"sales_info": []map[string]any{
+							{
+								"order_id":           7001,
+								"sale_date_time":     recentSale,
+								"transaction_amount": 64.90,
+							},
+						},
+						"items_info": []map[string]any{
+							{
+								"item_id":     "MLB7700551202",
+								"item_title":  "Kit Vasos Decorativos",
+								"item_type":   "gold_special",
+								"item_amount": 1,
+								"item_price":  64.90,
+								"order_id":    7001,
+							},
+						},
+						"marketplace_info": map[string]any{"marketplace": "SHIPPING"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+					// Order 7001: buyer-paid financing CFONPN (debited_from_operation=NO) — MUST be ignored!
+					{
+						"charge_info": map[string]any{
+							"detail_id":              5003,
+							"creation_date_time":     recentSale,
+							"transaction_detail":     "Taxa de parcelamento",
+							"debited_from_operation": "NO",
+							"detail_amount":          3.20,
+							"detail_type":            "CHARGE",
+							"detail_sub_type":        "CFONPN",
+						},
+						"sales_info": []map[string]any{
+							{"order_id": 7001, "sale_date_time": recentSale, "transaction_amount": 64.90},
+						},
+						"marketplace_info": map[string]any{"marketplace": "MP"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+					// Order 7002: bonified/canceled order — must be marked cancelled!
+					{
+						"charge_info": map[string]any{
+							"detail_id":              5004,
+							"creation_date_time":     recentSale,
+							"transaction_detail":     "Cobrança por vender",
+							"debited_from_operation": "YES",
+							"status":                 "BONUS_ON_BILL",
+							"detail_amount":          6.10,
+							"detail_type":            "CHARGE",
+							"detail_sub_type":        "CV",
+						},
+						"sales_info": []map[string]any{
+							{"order_id": 7002, "sale_date_time": recentSale, "transaction_amount": 30.90},
+						},
+						"items_info": []map[string]any{
+							{"item_id": "5133590971", "item_title": "Vasinho Cafezinho", "item_amount": 1, "item_price": 30.90, "order_id": 7002},
+						},
+						"marketplace_info": map[string]any{"marketplace": "CORE"},
+						"currency_info":    map[string]any{"currency_id": "BRL"},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	orders, total, err := p.SearchOrdersFromBillingPeriods(context.Background(), "default", "MLB", now.AddDate(0, 0, -30), now)
+	if err != nil {
+		t.Fatalf("SearchOrdersFromBillingPeriods failed: %v", err)
+	}
+	if total != 2 || len(orders) != 2 {
+		t.Fatalf("expected 2 orders (1 paid + 1 cancelled), got total=%d len=%d", total, len(orders))
+	}
+
+	sales, perItem := buildSalesMetrics(orders, total, 100, true)
+	if sales.PaidOrders != 1 || sales.CanceledOrders != 1 || sales.UnitsSold != 1 {
+		t.Errorf("unexpected counts: paid=%d canc=%d units=%d", sales.PaidOrders, sales.CanceledOrders, sales.UnitsSold)
+	}
+	if sales.GrossRevenue != 64.90 {
+		t.Errorf("GrossRevenue = %.2f, want 64.90", sales.GrossRevenue)
+	}
+	if sales.TotalSaleFees != 12.50 {
+		t.Errorf("TotalSaleFees = %.2f, want 12.50 (CFONPN must be ignored)", sales.TotalSaleFees)
+	}
+	if sales.TotalShippingCost != 8.90 {
+		t.Errorf("TotalShippingCost = %.2f, want 8.90", sales.TotalShippingCost)
+	}
+	if sales.NetRevenue != 43.50 {
+		t.Errorf("NetRevenue = %.2f, want 43.50", sales.NetRevenue)
+	}
+	agg := perItem["MLB7700551202"]
+	if agg == nil || agg.Units != 1 || agg.Orders != 1 || agg.SaleFees != 12.50 || agg.ShippingCost != 8.90 {
+		t.Errorf("unexpected MLB7700551202 agg: %+v", agg)
+	}
+}

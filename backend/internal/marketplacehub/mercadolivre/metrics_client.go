@@ -1096,6 +1096,559 @@ func (p *Provider) DiagnoseAppPermissions(ctx context.Context, accountKey, userI
 	return strings.Join(parts, " | ")
 }
 
+type billingDetailRow struct {
+	ChargeInfo struct {
+		CreationDateTime     string  `json:"creation_date_time"`
+		DetailID             int64   `json:"detail_id"`
+		TransactionDetail    string  `json:"transaction_detail"`
+		DebitedFromOperation string  `json:"debited_from_operation"`
+		Status               string  `json:"status"`
+		ChargeBonifiedID     any     `json:"charge_bonified_id"`
+		DetailAmount         float64 `json:"detail_amount"`
+		DetailType           string  `json:"detail_type"`
+		DetailSubType        string  `json:"detail_sub_type"`
+	} `json:"charge_info"`
+	SalesInfo []struct {
+		OrderID           int64   `json:"order_id"`
+		SaleDateTime      string  `json:"sale_date_time"`
+		TransactionAmount float64 `json:"transaction_amount"`
+		SaleFee           *struct {
+			Gross    float64 `json:"gross"`
+			Net      float64 `json:"net"`
+			Rebate   float64 `json:"rebate"`
+			Discount float64 `json:"discount"`
+		} `json:"sale_fee"`
+	} `json:"sales_info"`
+	ShippingInfo *struct {
+		ShippingID any     `json:"shipping_id"`
+		PackID     any     `json:"pack_id"`
+		Cost       float64 `json:"receiver_shipping_cost"`
+	} `json:"shipping_info"`
+	ItemsInfo []struct {
+		ItemID     any     `json:"item_id"`
+		ItemTitle  string  `json:"item_title"`
+		ItemType   string  `json:"item_type"`
+		ItemAmount int     `json:"item_amount"`
+		ItemPrice  float64 `json:"item_price"`
+		OrderID    int64   `json:"order_id"`
+	} `json:"items_info"`
+	MarketplaceInfo *struct {
+		Marketplace string `json:"marketplace"`
+	} `json:"marketplace_info"`
+	CurrencyInfo *struct {
+		CurrencyID string `json:"currency_id"`
+	} `json:"currency_info"`
+}
+
+// SearchOrdersFromBillingPeriods reconstructs period orders, per-item quantities/revenues,
+// ML sale fees (CV), and seller shipping costs (CXD/SHIPPING) from Mercado Livre's official
+// Billing Integration API (/billing/integration/periods/key/{key}/group/ML/details).
+// Used automatically as a fallback when /orders/search returns HTTP 403 PolicyAgent while
+// the app has "Faturamento de uma venda" (urn:ml:mktp:invoices:/read-only) enabled.
+func (p *Provider) SearchOrdersFromBillingPeriods(ctx context.Context, accountKey, siteID string, from, to time.Time) ([]OrderRecord, int, error) {
+	if strings.TrimSpace(siteID) == "" {
+		siteID = "MLB"
+	}
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+
+	// 1. Discover official billing period keys overlapping [fromUTC, toUTC].
+	periodKeys := p.resolveBillingPeriodKeys(ctx, accountKey, fromUTC, toUTC)
+	if len(periodKeys) == 0 {
+		return nil, 0, fmt.Errorf("nenhum período de faturamento disponível no Mercado Livre")
+	}
+
+	// 2. Fetch BILL details (and optional CREDIT_NOTE bonified charge IDs) sequentially per period
+	// using ML's recommended from_id pagination (limit=1000, sort_by=ID, order_by=ASC).
+	var allRows []billingDetailRow
+	bonifiedDetailIDs := make(map[int64]bool)
+	seenDetailIDs := make(map[int64]bool)
+	var firstErr error
+	succeededPeriods := 0
+
+	for _, key := range periodKeys {
+		rows, err := p.fetchBillingPeriodDetails(ctx, accountKey, key, "BILL")
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		succeededPeriods++
+		for _, r := range rows {
+			if r.ChargeInfo.DetailID > 0 {
+				if seenDetailIDs[r.ChargeInfo.DetailID] {
+					continue
+				}
+				seenDetailIDs[r.ChargeInfo.DetailID] = true
+			}
+			allRows = append(allRows, r)
+		}
+
+		// Best-effort fetch of credit notes to identify charges refunded/canceled on credit notes.
+		if cnRows, cnErr := p.fetchBillingPeriodDetails(ctx, accountKey, key, "CREDIT_NOTE"); cnErr == nil {
+			for _, r := range cnRows {
+				if bonID := int64Val(r.ChargeInfo.ChargeBonifiedID); bonID > 0 {
+					bonifiedDetailIDs[bonID] = true
+				}
+				if r.ChargeInfo.DetailID > 0 && !seenDetailIDs[r.ChargeInfo.DetailID] {
+					seenDetailIDs[r.ChargeInfo.DetailID] = true
+					allRows = append(allRows, r)
+				}
+			}
+		}
+	}
+
+	if succeededPeriods == 0 && firstErr != nil {
+		return nil, 0, firstErr
+	}
+
+	orders := aggregateBillingDetailsToOrders(allRows, bonifiedDetailIDs, siteID, fromUTC, toUTC)
+	return orders, len(orders), nil
+}
+
+func (p *Provider) resolveBillingPeriodKeys(ctx context.Context, accountKey string, fromUTC, toUTC time.Time) []string {
+	var keys []string
+	seen := make(map[string]bool)
+	addKey := func(k string) {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			return
+		}
+		seen[k] = true
+		keys = append(keys, k)
+	}
+
+	res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0", nil)
+	if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+		var payload struct {
+			Results []struct {
+				Key    string `json:"key"`
+				Period struct {
+					DateFrom string `json:"date_from"`
+					DateTo   string `json:"date_to"`
+				} `json:"period"`
+			} `json:"results"`
+		}
+		if json.Unmarshal(res.RawBody, &payload) == nil && len(payload.Results) > 0 {
+			for _, per := range payload.Results {
+				if per.Key == "" {
+					continue
+				}
+				pFrom, ok1 := parseMLTime(per.Period.DateFrom)
+				pTo, ok2 := parseMLTime(per.Period.DateTo)
+				if ok1 && ok2 {
+					// Add 24h buffer on DateTo because DateTo is YYYY-MM-DD (inclusive day).
+					if pTo.Add(24*time.Hour).Before(fromUTC) || pFrom.After(toUTC.Add(24*time.Hour)) {
+						continue
+					}
+				}
+				addKey(per.Key)
+			}
+		}
+	}
+
+	// Fallback / complement: construct YYYY-MM-01 keys from fromUTC through toUTC + 1 month
+	// (ML billing periods typically run from the 19th to the 18th of the following month).
+	if len(keys) == 0 {
+		cur := time.Date(fromUTC.Year(), fromUTC.Month(), 1, 0, 0, 0, 0, time.UTC)
+		end := time.Date(toUTC.Year(), toUTC.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0)
+		for !cur.After(end) && len(keys) < 7 {
+			addKey(cur.Format("2006-01-02"))
+			cur = cur.AddDate(0, 1, 0)
+		}
+	}
+	return keys
+}
+
+func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, periodKey, docType string) ([]billingDetailRow, error) {
+	const pageLimit = 1000
+	const maxPages = 5
+	var out []billingDetailRow
+	var fromID int64
+
+	for pageNum := 0; pageNum < maxPages; pageNum++ {
+		q := url.Values{}
+		q.Set("document_type", docType)
+		q.Set("limit", strconv.Itoa(pageLimit))
+		q.Set("from_id", strconv.FormatInt(fromID, 10))
+		q.Set("sort_by", "ID")
+		q.Set("order_by", "ASC")
+
+		path := fmt.Sprintf("/billing/integration/periods/key/%s/group/ML/details?%s", url.PathEscape(periodKey), q.Encode())
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		if err != nil {
+			return out, err
+		}
+		if res.StatusCode == http.StatusNotFound {
+			return out, nil
+		}
+		if res.StatusCode < 200 || res.StatusCode >= 300 {
+			return out, domain.NewUpstreamError(
+				domain.MarketplaceMercadoLivre,
+				res.StatusCode,
+				fmt.Sprintf("Falha ao consultar detalhes de faturamento (%s / %s — %s).", periodKey, docType, formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
+				res.JSON,
+			)
+		}
+
+		var payload struct {
+			LastID  int64              `json:"last_id"`
+			Results []billingDetailRow `json:"results"`
+		}
+		if err := json.Unmarshal(res.RawBody, &payload); err != nil {
+			return out, fmt.Errorf("decode ML billing details (%s): %w", periodKey, err)
+		}
+		if len(payload.Results) == 0 {
+			break
+		}
+		out = append(out, payload.Results...)
+		if len(payload.Results) < pageLimit || payload.LastID <= 0 || payload.LastID == fromID {
+			break
+		}
+		fromID = payload.LastID
+	}
+	return out, nil
+}
+
+func int64Val(v any) int64 {
+	switch t := v.(type) {
+	case int64:
+		return t
+	case int:
+		return int64(t)
+	case float64:
+		return int64(t)
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
+
+func normalizeBillingItemID(raw any, siteID string) string {
+	s := strings.TrimSpace(idString(raw))
+	if s == "" {
+		return ""
+	}
+	upper := strings.ToUpper(s)
+	allDigits := true
+	for _, r := range upper {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits && siteID != "" {
+		return strings.ToUpper(strings.TrimSpace(siteID)) + upper
+	}
+	return upper
+}
+
+func aggregateBillingDetailsToOrders(rows []billingDetailRow, bonifiedDetailIDs map[int64]bool, siteID string, fromUTC, toUTC time.Time) []OrderRecord {
+	type itemEntry struct {
+		itemID        string
+		title         string
+		listingTypeID string
+		qty           int
+		unitPrice     float64
+	}
+	type orderAgg struct {
+		orderID        int64
+		saleDateStr    string
+		saleTime       time.Time
+		currencyID     string
+		txAmount       float64
+		saleFeeNetHint float64
+		saleFeeTotal   float64
+		shippingTotal  float64
+		hasActiveCV    bool
+		hasBonifiedCV  bool
+		items          map[string]*itemEntry
+		itemOrder      []string
+	}
+
+	byOrder := make(map[int64]*orderAgg)
+	getOrder := func(oid int64) *orderAgg {
+		agg, ok := byOrder[oid]
+		if !ok {
+			agg = &orderAgg{
+				orderID:    oid,
+				currencyID: "BRL",
+				items:      make(map[string]*itemEntry),
+			}
+			byOrder[oid] = agg
+		}
+		return agg
+	}
+
+	for _, r := range rows {
+		// Determine associated order IDs (a billing row may link to 1 order or multiple orders in sales_info).
+		var orderIDs []int64
+		seenOID := make(map[int64]bool)
+		for _, si := range r.SalesInfo {
+			if si.OrderID > 0 && !seenOID[si.OrderID] {
+				seenOID[si.OrderID] = true
+				orderIDs = append(orderIDs, si.OrderID)
+			}
+		}
+		for _, ii := range r.ItemsInfo {
+			if ii.OrderID > 0 && !seenOID[ii.OrderID] {
+				seenOID[ii.OrderID] = true
+				orderIDs = append(orderIDs, ii.OrderID)
+			}
+		}
+		if len(orderIDs) == 0 {
+			// Account-level charge not tied to an order (e.g. Product Ads / subscription)
+			continue
+		}
+
+		// Populate order metadata (sale date, transaction amount, currency, items) once per order.
+		for _, si := range r.SalesInfo {
+			if si.OrderID <= 0 {
+				continue
+			}
+			agg := getOrder(si.OrderID)
+			if r.CurrencyInfo != nil && strings.TrimSpace(r.CurrencyInfo.CurrencyID) != "" {
+				agg.currencyID = strings.TrimSpace(r.CurrencyInfo.CurrencyID)
+			}
+			if agg.saleDateStr == "" && strings.TrimSpace(si.SaleDateTime) != "" {
+				agg.saleDateStr = strings.TrimSpace(si.SaleDateTime)
+				if ts, ok := parseMLTime(agg.saleDateStr); ok {
+					agg.saleTime = ts
+				}
+			}
+			if si.TransactionAmount > agg.txAmount {
+				agg.txAmount = si.TransactionAmount
+			}
+			if si.SaleFee != nil && si.SaleFee.Net > agg.saleFeeNetHint {
+				agg.saleFeeNetHint = si.SaleFee.Net
+			}
+		}
+
+		for _, ii := range r.ItemsInfo {
+			oid := ii.OrderID
+			if oid <= 0 && len(orderIDs) == 1 {
+				oid = orderIDs[0]
+			}
+			if oid <= 0 {
+				continue
+			}
+			agg := getOrder(oid)
+			if agg.saleDateStr == "" && strings.TrimSpace(r.ChargeInfo.CreationDateTime) != "" {
+				agg.saleDateStr = strings.TrimSpace(r.ChargeInfo.CreationDateTime)
+				if ts, ok := parseMLTime(agg.saleDateStr); ok {
+					agg.saleTime = ts
+				}
+			}
+			itemID := normalizeBillingItemID(ii.ItemID, siteID)
+			if itemID == "" {
+				continue
+			}
+			if _, exists := agg.items[itemID]; !exists {
+				qty := ii.ItemAmount
+				if qty <= 0 {
+					qty = 1
+				}
+				agg.items[itemID] = &itemEntry{
+					itemID:        itemID,
+					title:         strings.TrimSpace(ii.ItemTitle),
+					listingTypeID: strings.TrimSpace(ii.ItemType),
+					qty:           qty,
+					unitPrice:     ii.ItemPrice,
+				}
+				agg.itemOrder = append(agg.itemOrder, itemID)
+			}
+		}
+
+		// Skip buyer-paid financing surcharges not deducted from the seller.
+		if strings.EqualFold(strings.TrimSpace(r.ChargeInfo.DebitedFromOperation), "NO") {
+			continue
+		}
+
+		subType := strings.ToUpper(strings.TrimSpace(r.ChargeInfo.DetailSubType))
+		detailType := strings.ToUpper(strings.TrimSpace(r.ChargeInfo.DetailType))
+		status := strings.ToUpper(strings.TrimSpace(r.ChargeInfo.Status))
+		txDetail := strings.ToLower(strings.TrimSpace(r.ChargeInfo.TransactionDetail))
+		mp := ""
+		if r.MarketplaceInfo != nil {
+			mp = strings.ToUpper(strings.TrimSpace(r.MarketplaceInfo.Marketplace))
+		}
+
+		// Skip buyer-paid installment fee code explicitly.
+		if subType == "CFONPN" || subType == "PADS" {
+			continue
+		}
+
+		isShipping := mp == "SHIPPING" ||
+			subType == "CXD" || subType == "CFLX" || subType == "CFL" || subType == "BXD" || subType == "BFLX" || subType == "CENV" ||
+			strings.Contains(txDetail, "envio") || strings.Contains(txDetail, "envío") || strings.Contains(txDetail, "frete")
+
+		isSaleFee := !isShipping && (subType == "CV" || subType == "BV" || subType == "CVG" || subType == "CVF" || subType == "CVC" || subType == "CF" || subType == "CCMP" ||
+			mp == "CORE" || mp == "ML" || mp == "MP" ||
+			strings.Contains(txDetail, "venda") || strings.Contains(txDetail, "vender") || strings.Contains(txDetail, "venta") ||
+			strings.Contains(txDetail, "tarifa") || strings.Contains(txDetail, "comiss") || strings.Contains(txDetail, "custo fixo") || strings.Contains(txDetail, "taxa"))
+
+		isBonifiedCharge := strings.HasPrefix(status, "BONUS_ON") || bonifiedDetailIDs[r.ChargeInfo.DetailID]
+		amt := r.ChargeInfo.DetailAmount
+		if amt < 0 {
+			amt = -amt
+		}
+
+		// Prorate charge across associated orderIDs (almost always 1 order).
+		share := 1.0 / float64(len(orderIDs))
+		for _, oid := range orderIDs {
+			agg := getOrder(oid)
+			if agg.saleDateStr == "" && strings.TrimSpace(r.ChargeInfo.CreationDateTime) != "" {
+				agg.saleDateStr = strings.TrimSpace(r.ChargeInfo.CreationDateTime)
+				if ts, ok := parseMLTime(agg.saleDateStr); ok {
+					agg.saleTime = ts
+				}
+			}
+
+			if detailType == "BONUS" {
+				if isShipping {
+					agg.shippingTotal -= amt * share
+				} else if isSaleFee {
+					agg.saleFeeTotal -= amt * share
+					agg.hasBonifiedCV = true
+				}
+				continue
+			}
+
+			if isBonifiedCharge {
+				if isSaleFee {
+					agg.hasBonifiedCV = true
+				}
+				continue
+			}
+
+			if isShipping {
+				agg.shippingTotal += amt * share
+			} else if isSaleFee {
+				agg.saleFeeTotal += amt * share
+				agg.hasActiveCV = true
+			}
+		}
+	}
+
+	out := make([]OrderRecord, 0, len(byOrder))
+	for _, agg := range byOrder {
+		// Filter strictly to the requested period window when timestamp is known.
+		if !agg.saleTime.IsZero() {
+			if agg.saleTime.Before(fromUTC) || agg.saleTime.After(toUTC.Add(24*time.Hour)) {
+				continue
+			}
+		}
+
+		if agg.saleFeeTotal < 0 {
+			agg.saleFeeTotal = 0
+		}
+		if agg.shippingTotal < 0 {
+			agg.shippingTotal = 0
+		}
+		if agg.saleFeeTotal == 0 && agg.saleFeeNetHint > 0 && !agg.hasBonifiedCV {
+			agg.saleFeeTotal = agg.saleFeeNetHint
+		}
+
+		status := "paid"
+		if agg.hasBonifiedCV && !agg.hasActiveCV && agg.saleFeeTotal == 0 {
+			status = "cancelled"
+		}
+
+		// Compute total item gross to prorate order sale fee per item unit cleanly.
+		itemsGross := 0.0
+		for _, itemID := range agg.itemOrder {
+			ie := agg.items[itemID]
+			itemsGross += ie.unitPrice * float64(ie.qty)
+		}
+		orderTotal := agg.txAmount
+		if orderTotal <= 0 {
+			orderTotal = itemsGross
+		}
+
+		rec := OrderRecord{
+			ID:                 agg.orderID,
+			Status:             status,
+			DateCreated:        agg.saleDateStr,
+			DateClosed:         agg.saleDateStr,
+			TotalAmount:        orderTotal,
+			PaidAmount:         orderTotal,
+			CurrencyID:         agg.currencyID,
+			SellerShippingCost: agg.shippingTotal,
+		}
+
+		for _, itemID := range agg.itemOrder {
+			ie := agg.items[itemID]
+			up := ie.unitPrice
+			if up <= 0 && len(agg.itemOrder) == 1 && orderTotal > 0 && ie.qty > 0 {
+				up = orderTotal / float64(ie.qty)
+			}
+			lineGross := up * float64(ie.qty)
+			share := 0.0
+			if itemsGross > 0 {
+				share = lineGross / itemsGross
+			} else if len(agg.itemOrder) > 0 {
+				share = 1.0 / float64(len(agg.itemOrder))
+			}
+			unitSaleFee := 0.0
+			if ie.qty > 0 && agg.saleFeeTotal > 0 {
+				unitSaleFee = (agg.saleFeeTotal * share) / float64(ie.qty)
+			}
+
+			var oi struct {
+				Item struct {
+					ID                string `json:"id"`
+					Title             string `json:"title"`
+					CategoryID        string `json:"category_id"`
+					SellerCustomField string `json:"seller_custom_field"`
+					SellerSKU         string `json:"seller_sku"`
+				} `json:"item"`
+				Quantity      int     `json:"quantity"`
+				UnitPrice     float64 `json:"unit_price"`
+				FullUnitPrice float64 `json:"full_unit_price"`
+				GrossPrice    float64 `json:"gross_price"`
+				SaleFee       float64 `json:"sale_fee"`
+				ListingTypeID string  `json:"listing_type_id"`
+				Discounts     []struct {
+					Amounts struct {
+						Full   float64 `json:"full"`
+						Seller float64 `json:"seller"`
+					} `json:"amounts"`
+				} `json:"discounts"`
+			}
+			oi.Item.ID = ie.itemID
+			oi.Item.Title = ie.title
+			oi.Quantity = ie.qty
+			oi.UnitPrice = up
+			oi.SaleFee = unitSaleFee
+			oi.ListingTypeID = ie.listingTypeID
+			rec.OrderItems = append(rec.OrderItems, oi)
+		}
+
+		// If billing had a sale_fee on an order without items_info, still preserve total fee via Payments.
+		if len(rec.OrderItems) == 0 && agg.saleFeeTotal > 0 {
+			rec.Payments = append(rec.Payments, struct {
+				Status            string  `json:"status"`
+				TransactionAmount float64 `json:"transaction_amount"`
+				TotalPaidAmount   float64 `json:"total_paid_amount"`
+				MarketplaceFee    float64 `json:"marketplace_fee"`
+				ShippingCost      float64 `json:"shipping_cost"`
+				CouponAmount      float64 `json:"coupon_amount"`
+			}{
+				Status:            "approved",
+				TransactionAmount: orderTotal,
+				TotalPaidAmount:   orderTotal,
+				MarketplaceFee:    agg.saleFeeTotal,
+			})
+		}
+
+		out = append(out, rec)
+	}
+	return out
+}
+
 // SearchSellerQuestions calls GET /questions/search?seller_id={user_id}&api_version=4.
 func (p *Provider) SearchSellerQuestions(ctx context.Context, accountKey, userID, status string, limit int) ([]QuestionRecord, int, error) {
 	if limit <= 0 || limit > 50 {

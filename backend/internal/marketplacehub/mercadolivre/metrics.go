@@ -84,6 +84,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		orders          []OrderRecord
 		ordersTotal     int
 		ordersAvailable bool
+		ordersSource    string
 		unansweredQs    []QuestionRecord
 		unansweredTot   int
 		answeredQs      []QuestionRecord
@@ -177,8 +178,25 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	runAsync(func() {
 		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, now, 250)
 		if e != nil {
+			isForbidden := strings.Contains(e.Error(), "403") || strings.Contains(e.Error(), "PolicyAgent")
+			if isForbidden {
+				// Automatic fallback to Mercado Livre's official Billing Integration API
+				// (/billing/integration/periods/key/{KEY}/group/ML/details), which works with
+				// the "Faturamento de uma venda" (urn:ml:mktp:invoices:/read-only) permission.
+				bOrders, bTotal, bErr := p.SearchOrdersFromBillingPeriods(ctx, accountKey, report.Seller.SiteID, from, now)
+				if bErr == nil {
+					orders = bOrders
+					ordersTotal = bTotal
+					ordersAvailable = true
+					ordersSource = "ml_billing_api"
+					log.Printf("ml_metrics_billing_fallback: seller=%s days=%d orders=%d", userID, days, len(bOrders))
+					addWarn("Pedidos, tarifas e fretes coletados via API de Faturamento do Mercado Livre (/billing), pois /orders/search retornou HTTP 403 (habilite 'Vendas e envios' no DevCenter para dados em tempo real).")
+					return
+				}
+				log.Printf("ml_metrics_billing_fallback_err: seller=%s err=%v", userID, bErr)
+			}
 			warnMsg := "Falha ao consultar pedidos do período: " + e.Error()
-			if strings.Contains(e.Error(), "403") || strings.Contains(e.Error(), "PolicyAgent") {
+			if isForbidden {
 				if diag := p.DiagnoseAppPermissions(ctx, accountKey, userID); diag != "" {
 					warnMsg += " — Diagnóstico do aplicativo: " + diag
 					log.Printf("ml_metrics_app_diag: seller=%s %s", userID, diag)
@@ -190,6 +208,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		orders = list
 		ordersTotal = total
 		ordersAvailable = true
+		ordersSource = "live_api"
 	})
 	runAsync(func() {
 		list, total, e := p.SearchSellerQuestions(ctx, accountKey, userID, "UNANSWERED", 50)
@@ -211,15 +230,18 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	wg.Wait()
 
-	// 2b. Enrich paid orders with real seller shipping costs (/shipments/{id}/costs)
-	// and seller-funded discounts (/orders/{id}/discounts).
-	if len(orders) > 0 {
+	// 2b. Enrich live /orders/search orders with real seller shipping costs (/shipments/{id}/costs)
+	// and seller-funded discounts (/orders/{id}/discounts). Billing fallback already carries exact fees & shipping.
+	if len(orders) > 0 && ordersSource != "ml_billing_api" {
 		p.EnrichOrdersFinancials(ctx, accountKey, userID, orders)
 	}
 
 	// 3. Populate traffic, sales, and questions aggregates.
 	report.Traffic = buildTrafficMetrics(visitsRes, days)
 	salesMetrics, itemSalesMap := buildSalesMetrics(orders, ordersTotal, report.Traffic.TotalVisits, ordersAvailable)
+	if ordersSource != "" {
+		salesMetrics.DataSource = ordersSource
+	}
 	report.Sales = salesMetrics
 
 	// 4. Prioritize which item IDs to fetch in detail (unhealthy + warning + sold in period + active up to maxItems).
@@ -1402,6 +1424,8 @@ func parseMLTime(s string) (time.Time, bool) {
 		time.RFC3339,
 		"2006-01-02T15:04:05.000-0700",
 		"2006-01-02T15:04:05-0700",
+		"2006-01-02T15:04:05.000",
+		"2006-01-02T15:04:05",
 		"2006-01-02",
 	}
 	for _, layout := range layouts {
