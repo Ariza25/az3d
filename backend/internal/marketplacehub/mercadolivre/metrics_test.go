@@ -990,7 +990,7 @@ func TestBillingCircuitBreaker_ShortCircuitsPersistent429AndEmptyBillFallback(t 
 	}
 
 	// Empty BILL for p1Key (amount > 0) must NOT have been cached.
-	if _, cached := p.getCachedBillingDetails("default", p1Key, "BILL"); cached {
+	if _, cached := p.getCachedBillingDetails(ctx, "default", p1Key, "BILL"); cached {
 		t.Errorf("expected empty BILL response for period with amount > 0 NOT to be cached")
 	}
 

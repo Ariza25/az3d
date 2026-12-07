@@ -1,6 +1,16 @@
 package domain
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+// BillingCacheStore is an optional Store extension that persists slow/rate-limited
+// marketplace billing snapshots (e.g. closed ML monthly billing cycles) across server restarts.
+type BillingCacheStore interface {
+	GetBillingCache(ctx context.Context, marketplace MarketplaceID, cacheKey string) ([]byte, bool)
+	SetBillingCache(ctx context.Context, marketplace MarketplaceID, cacheKey string, payload []byte, ttl time.Duration)
+}
 
 // Store abstracts persistence so the API runs seamlessly on PostgreSQL (production)
 // or SQLite (local development / bootstrap before DATABASE_URL is configured).

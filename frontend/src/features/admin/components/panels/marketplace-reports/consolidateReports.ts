@@ -267,7 +267,11 @@ function mergePostSale(reports: HubStoreMetricsReport[]): HubPostSaleMetrics | u
     if (ps.claims) claims.push(...ps.claims);
     if (ps.unread_packs) unreadPacks.push(...ps.unread_packs);
     if (ps.recent_reviews) {
-      for (const rev of ps.recent_reviews) {
+      // Keep up to 25 most recent reviews per channel so one busy channel never pushes another out in "Todos".
+      const channelRevs = [...ps.recent_reviews]
+        .sort((a, b) => (b.date_created || '').localeCompare(a.date_created || ''))
+        .slice(0, 25);
+      for (const rev of channelRevs) {
         recentReviews.push({
           ...rev,
           channel: rev.channel || mp,
@@ -288,7 +292,7 @@ function mergePostSale(reports: HubStoreMetricsReport[]): HubPostSaleMetrics | u
     avg_store_rating: totalReviews > 0 ? round2(weightedRatingSum / totalReviews) : 0,
     claims,
     unread_packs: unreadPacks,
-    recent_reviews: recentReviews.slice(0, 40),
+    recent_reviews: recentReviews.slice(0, 50),
   };
 }
 

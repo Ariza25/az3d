@@ -385,3 +385,51 @@ func templateModelToDomain(r models.MarketplaceListingTemplate) domain.ListingTe
 	}
 	return tpl
 }
+
+// GetBillingCache retrieves a non-expired persisted billing payload scoped to the active tenant.
+func (s *GormTenantStore) GetBillingCache(ctx context.Context, marketplace domain.MarketplaceID, cacheKey string) ([]byte, bool) {
+	db, err := s.db()
+	if err != nil {
+		return nil, false
+	}
+	tenantID := domain.TenantIDFromContext(ctx)
+	if tenantID == 0 || strings.TrimSpace(cacheKey) == "" {
+		return nil, false
+	}
+
+	var rec models.MarketplaceBillingCache
+	err = db.WithContext(ctx).
+		Where("tenant_id = ? AND provider = ? AND cache_key = ? AND expires_at > ?",
+			tenantID, string(marketplace), strings.TrimSpace(cacheKey), time.Now().UTC()).
+		First(&rec).Error
+	if err != nil || strings.TrimSpace(rec.PayloadJSON) == "" {
+		return nil, false
+	}
+	return []byte(rec.PayloadJSON), true
+}
+
+// SetBillingCache upserts a billing payload into PostgreSQL so closed periods survive cold starts and deploys.
+func (s *GormTenantStore) SetBillingCache(ctx context.Context, marketplace domain.MarketplaceID, cacheKey string, payload []byte, ttl time.Duration) {
+	db, err := s.db()
+	if err != nil || ttl <= 0 || len(payload) == 0 {
+		return
+	}
+	tenantID := domain.TenantIDFromContext(ctx)
+	if tenantID == 0 || strings.TrimSpace(cacheKey) == "" {
+		return
+	}
+
+	now := time.Now().UTC()
+	rec := models.MarketplaceBillingCache{
+		TenantID:    tenantID,
+		Provider:    string(marketplace),
+		CacheKey:    strings.TrimSpace(cacheKey),
+		PayloadJSON: string(payload),
+		ExpiresAt:   now.Add(ttl),
+		UpdatedAt:   now,
+	}
+	_ = db.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "tenant_id"}, {Name: "provider"}, {Name: "cache_key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"payload_json", "expires_at", "updated_at"}),
+	}).Create(&rec).Error
+}

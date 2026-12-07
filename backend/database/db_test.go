@@ -65,6 +65,7 @@ func TestTenantScopedTablesCoversPersistedTenantModels(t *testing.T) {
 		models.MarketplaceListingTemplate{},
 		models.MarketplacePublishLog{},
 		models.ShopeeAutoBoostConfig{},
+		models.MarketplaceBillingCache{},
 	}
 
 	configured := make(map[string]struct{}, len(tenantScopedTables))

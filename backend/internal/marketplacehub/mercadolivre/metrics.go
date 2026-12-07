@@ -466,6 +466,20 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 
 	var reviewsMu sync.Mutex
 	var collectedReviews []domain.ProductReviewHighlight
+	reviewsChecked := 0
+	reviewsWithData := 0
+	reviewsTotalCount := 0
+	reviewsErrCount := 0
+	firstReviewErr := ""
+
+	// Only query /reviews/item on listings that have historical or period sales (buyers can only
+	// review purchased items). This cuts ~80% of pointless requests and avoids ML 429 rate limits.
+	soldReviewTargets := 0
+	for i := range items {
+		if items[i].SoldQuantity > 0 || items[i].PeriodUnits > 0 || items[i].PeriodOrders > 0 {
+			soldReviewTargets++
+		}
+	}
 
 	for i := range items {
 		if ctx.Err() != nil {
@@ -525,15 +539,27 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 				}
 			}
 
-			// Product buyer reviews (/reviews/item/{id}?limit=10, passing catalog_product_id when present).
-			if rev, err := p.GetItemReviewsSummaryWithCatalog(ctx, accountKey, it.ID, it.Title, it.CatalogProductID); err == nil && rev != nil && rev.TotalReviews > 0 {
-				it.ReviewAverage = rev.RatingAverage
-				it.ReviewCount = rev.TotalReviews
-				if len(rev.RecentReviews) > 0 {
-					reviewsMu.Lock()
-					collectedReviews = append(collectedReviews, rev.RecentReviews...)
-					reviewsMu.Unlock()
+			// Product buyer reviews (/reviews/item/{id} with limit & catalog fallbacks).
+			shouldCheckReviews := it.SoldQuantity > 0 || it.PeriodUnits > 0 || it.PeriodOrders > 0 || (soldReviewTargets == 0 && idx < 10)
+			if shouldCheckReviews {
+				rev, revErr := p.GetItemReviewsSummaryWithCatalog(ctx, accountKey, it.ID, it.Title, it.CatalogProductID)
+				reviewsMu.Lock()
+				reviewsChecked++
+				if revErr != nil {
+					reviewsErrCount++
+					if firstReviewErr == "" {
+						firstReviewErr = revErr.Error()
+					}
+				} else if rev != nil && (rev.TotalReviews > 0 || len(rev.RecentReviews) > 0) {
+					reviewsWithData++
+					reviewsTotalCount += rev.TotalReviews
+					it.ReviewAverage = rev.RatingAverage
+					it.ReviewCount = rev.TotalReviews
+					if len(rev.RecentReviews) > 0 {
+						collectedReviews = append(collectedReviews, rev.RecentReviews...)
+					}
 				}
+				reviewsMu.Unlock()
 			}
 
 			// Purchase Experience details for items losing exposure or in warning state.
@@ -556,6 +582,13 @@ func enrichListings(ctx context.Context, p *Provider, accountKey, siteID string,
 		}()
 	}
 	wg.Wait()
+	if !isLocalTestBaseURL(p.cfg.APIBaseURL) && reviewsChecked > 0 {
+		log.Printf("ml_reviews_summary: checked=%d with_reviews=%d total_reviews=%d comments=%d errors=%d first_err=%s",
+			reviewsChecked, reviewsWithData, reviewsTotalCount, len(collectedReviews), reviewsErrCount, firstReviewErr)
+	}
+	if reviewsErrCount > 0 && reviewsWithData == 0 && firstReviewErr != "" {
+		addWarn("Falha ao consultar avaliações/comentários no Mercado Livre (/reviews/item): " + firstReviewErr)
+	}
 	return collectedReviews
 }
 

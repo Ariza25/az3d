@@ -14,9 +14,6 @@ import {
 import { Modal, TabItem } from '../../../components/ui';
 import { ProductFormContainer as ProductFormModal } from '../ProductFormContainer';
 import {
-  PricingCalculator,
-  PricingManagementPanel,
-  ProductionCostsPanel,
   MarketplaceConnectionsPanel,
   CarrierSettingsPanel,
   MarketplacePublisherPanel,
@@ -50,7 +47,6 @@ export type AdminSection =
   | 'pipeline'
   | 'inventory'
   | 'filaments'
-  | 'pricing'
   | 'split_3mf'
   | 'settings'
   | 'marketplaces'
@@ -449,14 +445,6 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
                 onAdjustStock={onAdjustStock}
                 onPrepareRestock={onPrepareRestock}
               />
-            )}
-
-            {activeTab === 'pricing' && (
-              <div className="space-y-6">
-                <PricingCalculator tenantId={activeTenant?.id} products={products} />
-                <PricingManagementPanel tenantId={activeTenant?.id} products={products} />
-                <ProductionCostsPanel tenantId={activeTenant?.id} products={products} />
-              </div>
             )}
 
             {activeTab === 'marketplaces' && (

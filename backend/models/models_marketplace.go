@@ -300,3 +300,16 @@ type ShopeeAutoBoostConfig struct {
 	CreatedAt      time.Time  `json:"created_at"`
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
+
+// MarketplaceBillingCache persists official marketplace billing responses (e.g. closed ML monthly
+// billing cycles) in PostgreSQL so Cloud Run cold starts and deploys never re-burn ML's 5 req/min quota.
+type MarketplaceBillingCache struct {
+	ID          uint      `gorm:"primaryKey" json:"id"`
+	TenantID    uint      `gorm:"not null;uniqueIndex:idx_mp_billing_cache_key,priority:1" json:"tenant_id"`
+	Provider    string    `gorm:"size:40;not null;uniqueIndex:idx_mp_billing_cache_key,priority:2" json:"provider"`
+	CacheKey    string    `gorm:"size:160;not null;uniqueIndex:idx_mp_billing_cache_key,priority:3" json:"cache_key"`
+	PayloadJSON string    `gorm:"type:text;not null" json:"-"`
+	ExpiresAt   time.Time `gorm:"not null;index" json:"expires_at"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}

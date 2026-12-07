@@ -43,6 +43,7 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   postSale,
 }) => {
   const [reviewFilter, setReviewFilter] = useState<'all' | 'with_text' | 'low_rating'>('all');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'mercadolivre' | 'shopee'>('all');
 
   const openClaims = postSale?.open_claims_count || 0;
   const recentClaims = postSale?.recent_claims_count || 0;
@@ -53,23 +54,32 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   const reviewedItems = postSale?.reviewed_items_count || 0;
 
   const allReviews = postSale?.recent_reviews || [];
+  const mlCount = useMemo(() => allReviews.filter((r) => r.channel === 'mercadolivre').length, [allReviews]);
+  const shopeeCount = useMemo(() => allReviews.filter((r) => r.channel === 'shopee').length, [allReviews]);
+  const hasMultipleChannels = mlCount > 0 && shopeeCount > 0;
+
+  const channelScopedReviews = useMemo(() => {
+    if (channelFilter === 'all') return allReviews;
+    return allReviews.filter((r) => r.channel === channelFilter);
+  }, [allReviews, channelFilter]);
+
   const withTextCount = useMemo(
-    () => allReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim())).length,
-    [allReviews]
+    () => channelScopedReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim())).length,
+    [channelScopedReviews]
   );
   const lowRatingCount = useMemo(
-    () => allReviews.filter((r) => r.rate > 0 && r.rate <= 3).length,
-    [allReviews]
+    () => channelScopedReviews.filter((r) => r.rate > 0 && r.rate <= 3).length,
+    [channelScopedReviews]
   );
   const filteredReviews = useMemo(() => {
     if (reviewFilter === 'with_text') {
-      return allReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim()));
+      return channelScopedReviews.filter((r) => Boolean(r.content?.trim() || r.title?.trim()));
     }
     if (reviewFilter === 'low_rating') {
-      return allReviews.filter((r) => r.rate > 0 && r.rate <= 3);
+      return channelScopedReviews.filter((r) => r.rate > 0 && r.rate <= 3);
     }
-    return allReviews;
-  }, [allReviews, reviewFilter]);
+    return channelScopedReviews;
+  }, [channelScopedReviews, reviewFilter]);
 
   return (
     <div className="space-y-6">
@@ -328,31 +338,62 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
         </div>
 
         {allReviews.length > 0 && (
-          <div className="mb-4 flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar avaliações">
-            {(
-              [
-                { id: 'all', label: `Todas (${allReviews.length})` },
-                { id: 'with_text', label: `Com comentário (${withTextCount})` },
-                { id: 'low_rating', label: `Atenção ≤3★ (${lowRatingCount})` },
-              ] as const
-            ).map((opt) => {
-              const active = reviewFilter === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setReviewFilter(opt.id)}
-                  className={`min-h-[28px] rounded-lg border px-2.5 py-1 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 ${
-                    active
-                      ? 'border-cyan-600 bg-cyan-600 text-white dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
-                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-slate-300 dark:hover:bg-chumbo-800'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar avaliações">
+              {(
+                [
+                  { id: 'all', label: `Todas (${channelScopedReviews.length})` },
+                  { id: 'with_text', label: `Com comentário (${withTextCount})` },
+                  { id: 'low_rating', label: `Atenção ≤3★ (${lowRatingCount})` },
+                ] as const
+              ).map((opt) => {
+                const active = reviewFilter === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setReviewFilter(opt.id)}
+                    className={`min-h-[28px] rounded-lg border px-2.5 py-1 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 ${
+                      active
+                        ? 'border-cyan-600 bg-cyan-600 text-white dark:border-laser-400 dark:bg-laser-400 dark:text-chumbo-950'
+                        : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-slate-300 dark:hover:bg-chumbo-800'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {hasMultipleChannels && (
+              <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar por canal">
+                {(
+                  [
+                    { id: 'all', label: `Todos os canais (${allReviews.length})` },
+                    { id: 'mercadolivre', label: `Mercado Livre (${mlCount})` },
+                    { id: 'shopee', label: `Shopee (${shopeeCount})` },
+                  ] as const
+                ).map((ch) => {
+                  const active = channelFilter === ch.id;
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setChannelFilter(ch.id)}
+                      className={`min-h-[28px] rounded-lg border px-2.5 py-1 text-[11px] font-bold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600 dark:focus-visible:outline-laser-400 ${
+                        active
+                          ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-400 dark:text-chumbo-950'
+                          : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-slate-300 dark:hover:bg-chumbo-800'
+                      }`}
+                    >
+                      {ch.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
 

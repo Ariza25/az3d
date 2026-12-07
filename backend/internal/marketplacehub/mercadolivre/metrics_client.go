@@ -1217,24 +1217,55 @@ func billingCacheTTL(periodStatus string) time.Duration {
 	return 3 * time.Minute
 }
 
+func billingDBCacheTTL(periodStatus string) time.Duration {
+	if strings.EqualFold(strings.TrimSpace(periodStatus), "CLOSED") {
+		return 30 * 24 * time.Hour
+	}
+	return 15 * time.Minute
+}
+
+func (p *Provider) billingCacheStore() (domain.BillingCacheStore, bool) {
+	if p == nil || p.store == nil || isLocalTestBaseURL(p.cfg.APIBaseURL) {
+		return nil, false
+	}
+	cs, ok := p.store.(domain.BillingCacheStore)
+	return cs, ok
+}
+
 func (p *Provider) billingCachePrefix(accountKey string) string {
 	return strings.TrimSpace(p.cfg.APIBaseURL) + "|" + strings.TrimSpace(accountKey)
 }
 
-func (p *Provider) getCachedBillingPeriods(accountKey string) ([]billingPeriodMeta, bool) {
+func (p *Provider) getCachedBillingPeriods(ctx context.Context, accountKey string) ([]billingPeriodMeta, bool) {
 	key := p.billingCachePrefix(accountKey)
 	billingCacheMu.RLock()
 	entry, ok := billingPeriodsCache[key]
 	billingCacheMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return nil, false
+	if ok && !time.Now().After(entry.expiresAt) {
+		cp := make([]billingPeriodMeta, len(entry.periods))
+		copy(cp, entry.periods)
+		return cp, true
 	}
-	cp := make([]billingPeriodMeta, len(entry.periods))
-	copy(cp, entry.periods)
-	return cp, true
+	if cs, ok := p.billingCacheStore(); ok {
+		if raw, hit := cs.GetBillingCache(ctx, domain.MarketplaceMercadoLivre, "periods:ML:BILL"); hit {
+			var decoded []billingPeriodMeta
+			if json.Unmarshal(raw, &decoded) == nil && len(decoded) > 0 {
+				billingCacheMu.Lock()
+				billingPeriodsCache[key] = cachedBillingPeriods{
+					periods:   decoded,
+					expiresAt: time.Now().Add(10 * time.Minute),
+				}
+				billingCacheMu.Unlock()
+				cp := make([]billingPeriodMeta, len(decoded))
+				copy(cp, decoded)
+				return cp, true
+			}
+		}
+	}
+	return nil, false
 }
 
-func (p *Provider) setCachedBillingPeriods(accountKey string, periods []billingPeriodMeta) {
+func (p *Provider) setCachedBillingPeriods(ctx context.Context, accountKey string, periods []billingPeriodMeta) {
 	if len(periods) == 0 {
 		return
 	}
@@ -1255,22 +1286,44 @@ func (p *Provider) setCachedBillingPeriods(accountKey string, periods []billingP
 		expiresAt: time.Now().Add(10 * time.Minute),
 	}
 	billingCacheMu.Unlock()
+	if cs, ok := p.billingCacheStore(); ok {
+		if raw, err := json.Marshal(cp); err == nil {
+			cs.SetBillingCache(ctx, domain.MarketplaceMercadoLivre, "periods:ML:BILL", raw, 6*time.Hour)
+		}
+	}
 }
 
-func (p *Provider) getCachedBillingDetails(accountKey, periodKey, docType string) ([]billingDetailRow, bool) {
+func (p *Provider) getCachedBillingDetails(ctx context.Context, accountKey, periodKey, docType string) ([]billingDetailRow, bool) {
 	key := p.billingCachePrefix(accountKey) + "|" + periodKey + "|" + docType
 	billingCacheMu.RLock()
 	entry, ok := billingDetailsCache[key]
 	billingCacheMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return nil, false
+	if ok && !time.Now().After(entry.expiresAt) {
+		cp := make([]billingDetailRow, len(entry.rows))
+		copy(cp, entry.rows)
+		return cp, true
 	}
-	cp := make([]billingDetailRow, len(entry.rows))
-	copy(cp, entry.rows)
-	return cp, true
+	if cs, ok := p.billingCacheStore(); ok {
+		dbKey := fmt.Sprintf("details:%s:%s", periodKey, docType)
+		if raw, hit := cs.GetBillingCache(ctx, domain.MarketplaceMercadoLivre, dbKey); hit {
+			var decoded []billingDetailRow
+			if json.Unmarshal(raw, &decoded) == nil {
+				billingCacheMu.Lock()
+				billingDetailsCache[key] = cachedBillingDetails{
+					rows:      decoded,
+					expiresAt: time.Now().Add(30 * time.Minute),
+				}
+				billingCacheMu.Unlock()
+				cp := make([]billingDetailRow, len(decoded))
+				copy(cp, decoded)
+				return cp, true
+			}
+		}
+	}
+	return nil, false
 }
 
-func (p *Provider) setCachedBillingDetails(accountKey, periodKey, docType, periodStatus string, rows []billingDetailRow) {
+func (p *Provider) setCachedBillingDetails(ctx context.Context, accountKey, periodKey, docType, periodStatus string, rows []billingDetailRow) {
 	cp := make([]billingDetailRow, len(rows))
 	copy(cp, rows)
 	key := p.billingCachePrefix(accountKey) + "|" + periodKey + "|" + docType
@@ -1288,25 +1341,46 @@ func (p *Provider) setCachedBillingDetails(accountKey, periodKey, docType, perio
 		expiresAt: time.Now().Add(billingCacheTTL(periodStatus)),
 	}
 	billingCacheMu.Unlock()
+	if cs, ok := p.billingCacheStore(); ok {
+		if raw, err := json.Marshal(cp); err == nil {
+			dbKey := fmt.Sprintf("details:%s:%s", periodKey, docType)
+			cs.SetBillingCache(ctx, domain.MarketplaceMercadoLivre, dbKey, raw, billingDBCacheTTL(periodStatus))
+		}
+	}
 }
 
-func (p *Provider) getCachedBillingSummary(accountKey, periodKey string) (domain.BillingPeriodSummary, bool) {
+func (p *Provider) getCachedBillingSummary(ctx context.Context, accountKey, periodKey string) (domain.BillingPeriodSummary, bool) {
 	key := p.billingCachePrefix(accountKey) + "|" + periodKey
 	billingCacheMu.RLock()
 	entry, ok := billingSummaryCache[key]
 	billingCacheMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return domain.BillingPeriodSummary{}, false
+	if ok && !time.Now().After(entry.expiresAt) {
+		cp := entry.summary
+		if len(entry.summary.ChargeBreakdown) > 0 {
+			cp.ChargeBreakdown = make([]domain.BillingChargeGroup, len(entry.summary.ChargeBreakdown))
+			copy(cp.ChargeBreakdown, entry.summary.ChargeBreakdown)
+		}
+		return cp, true
 	}
-	cp := entry.summary
-	if len(entry.summary.ChargeBreakdown) > 0 {
-		cp.ChargeBreakdown = make([]domain.BillingChargeGroup, len(entry.summary.ChargeBreakdown))
-		copy(cp.ChargeBreakdown, entry.summary.ChargeBreakdown)
+	if cs, ok := p.billingCacheStore(); ok {
+		dbKey := fmt.Sprintf("summary:%s", periodKey)
+		if raw, hit := cs.GetBillingCache(ctx, domain.MarketplaceMercadoLivre, dbKey); hit {
+			var decoded domain.BillingPeriodSummary
+			if json.Unmarshal(raw, &decoded) == nil && decoded.Key != "" {
+				billingCacheMu.Lock()
+				billingSummaryCache[key] = cachedBillingPeriodSummary{
+					summary:   decoded,
+					expiresAt: time.Now().Add(30 * time.Minute),
+				}
+				billingCacheMu.Unlock()
+				return decoded, true
+			}
+		}
 	}
-	return cp, true
+	return domain.BillingPeriodSummary{}, false
 }
 
-func (p *Provider) setCachedBillingSummary(accountKey, periodKey, periodStatus string, summary domain.BillingPeriodSummary) {
+func (p *Provider) setCachedBillingSummary(ctx context.Context, accountKey, periodKey, periodStatus string, summary domain.BillingPeriodSummary) {
 	cp := summary
 	if len(summary.ChargeBreakdown) > 0 {
 		cp.ChargeBreakdown = make([]domain.BillingChargeGroup, len(summary.ChargeBreakdown))
@@ -1327,6 +1401,12 @@ func (p *Provider) setCachedBillingSummary(accountKey, periodKey, periodStatus s
 		expiresAt: time.Now().Add(billingCacheTTL(periodStatus)),
 	}
 	billingCacheMu.Unlock()
+	if cs, ok := p.billingCacheStore(); ok {
+		if raw, err := json.Marshal(cp); err == nil {
+			dbKey := fmt.Sprintf("summary:%s", periodKey)
+			cs.SetBillingCache(ctx, domain.MarketplaceMercadoLivre, dbKey, raw, billingDBCacheTTL(periodStatus))
+		}
+	}
 }
 
 func isLocalTestBaseURL(rawURL string) bool {
@@ -1357,7 +1437,10 @@ func parseRetryAfterDelay(raw string, fallback time.Duration) time.Duration {
 	}
 	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
 		d := time.Duration(secs) * time.Second
-		if d > 5*time.Second {
+		if d > 16*time.Second {
+			return 16 * time.Second
+		}
+		if d < 5*time.Second {
 			return 5 * time.Second
 		}
 		return d
@@ -1415,14 +1498,16 @@ func (p *Provider) doBillingJSONWithRetry(ctx context.Context, accountKey, path 
 	}
 
 	localTest := isLocalTestBaseURL(p.cfg.APIBaseURL)
-	minSpacing := 220 * time.Millisecond
+	minSpacing := 300 * time.Millisecond
 	backoffs := []time.Duration{650 * time.Millisecond, 1500 * time.Millisecond}
-	retry429Delay := 1200 * time.Millisecond
-	cooldownDur := 25 * time.Second
+	retry429Delay := 13 * time.Second
+	max429Retries := 2
+	cooldownDur := 20 * time.Second
 	if localTest {
 		minSpacing = 0
 		backoffs = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 		retry429Delay = 10 * time.Millisecond
+		max429Retries = 1
 		cooldownDur = 150 * time.Millisecond
 	}
 
@@ -1459,26 +1544,24 @@ func (p *Provider) doBillingJSONWithRetry(ctx context.Context, accountKey, path 
 		}
 		lastRes = res
 
-		// ML /billing enforces a strict 5 requests/minute token bucket. Allow at most 1 short
-		// retry for a transient boundary hit, then trip the circuit breaker immediately so
-		// remaining billing calls fail fast instead of burning 40+ seconds in retry loops.
+		// ML /billing enforces a strict 5 requests/minute token bucket (~1 token every 12s).
+		// When cold-loading closed cycles (which are persisted in PostgreSQL for 30 days once
+		// fetched), wait ~13s for the next slot to replenish rather than retrying after 1s and
+		// immediately tripping the circuit breaker.
 		if res.StatusCode == http.StatusTooManyRequests {
-			if !allowRetry429 || attempt >= 1 {
+			if !allowRetry429 || attempt >= max429Retries {
 				p.setBillingCooldown(accountKey, cooldownDur)
 				if !localTest {
 					log.Printf("ml_billing_rate_limited: path=%s cooldown=%s", path, cooldownDur)
 				}
 				return res, nil
 			}
-			if !localTest {
-				log.Printf("ml_billing_retry: path=%s status=429 attempt=%d", path, attempt+1)
-			}
 			delay := retry429Delay
 			if !localTest {
 				delay = parseRetryAfterDelay(res.RetryAfter, delay)
-				if delay > 2*time.Second {
-					delay = 2 * time.Second
-				}
+			}
+			if !localTest {
+				log.Printf("ml_billing_retry: path=%s status=429 attempt=%d wait=%s", path, attempt+1, delay)
 			}
 			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
 				return nil, sleepErr
@@ -1507,7 +1590,7 @@ func (p *Provider) doBillingJSONWithRetry(ctx context.Context, accountKey, path 
 // fetchBillingMonthlyPeriods fetches official monthly billing periods once via
 // GET /billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0.
 func (p *Provider) fetchBillingMonthlyPeriods(ctx context.Context, accountKey string) ([]billingPeriodMeta, error) {
-	if cached, ok := p.getCachedBillingPeriods(accountKey); ok {
+	if cached, ok := p.getCachedBillingPeriods(ctx, accountKey); ok {
 		return cached, nil
 	}
 	res, err := p.doBillingJSON(ctx, accountKey, "/billing/integration/monthly/periods?group=ML&document_type=BILL&limit=12&offset=0")
@@ -1560,7 +1643,7 @@ func (p *Provider) fetchBillingMonthlyPeriods(ctx context.Context, accountKey st
 		})
 	}
 	if res.StatusCode == http.StatusOK && len(out) > 0 {
-		p.setCachedBillingPeriods(accountKey, out)
+		p.setCachedBillingPeriods(ctx, accountKey, out)
 	}
 	return out, nil
 }
@@ -1642,17 +1725,53 @@ func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
 	var allRows []billingDetailRow
 	bonifiedDetailIDs := make(map[int64]bool)
 	seenDetailIDs := make(map[int64]bool)
+	periodSeenByKey := make(map[string]map[int64]bool, len(periodKeys))
+	var creditNoteCandidates []string
 	var firstErr error
 	succeededPeriods := 0
 
+	appendPeriodRows := func(key string, rows []billingDetailRow) {
+		pSeen, ok := periodSeenByKey[key]
+		if !ok {
+			pSeen = make(map[int64]bool, len(rows))
+			periodSeenByKey[key] = pSeen
+		}
+		for _, r := range rows {
+			if r.ChargeInfo.DetailID > 0 {
+				if !pSeen[r.ChargeInfo.DetailID] {
+					pSeen[r.ChargeInfo.DetailID] = true
+					out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+				}
+				if seenDetailIDs[r.ChargeInfo.DetailID] {
+					continue
+				}
+				seenDetailIDs[r.ChargeInfo.DetailID] = true
+			} else {
+				out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+			}
+			allRows = append(allRows, r)
+		}
+	}
+
+	// Pass 1: Fetch BILL for every overlapping period FIRST so optional CREDIT_NOTE calls
+	// never exhaust ML's 5 req/min quota before closed months (e.g. Oct/Nov) finish loading.
 	for _, key := range periodKeys {
 		isOptional := optionalKeys[key]
 		if isOptional && p.isBillingRateLimited(accountKey) {
 			continue
 		}
 		periodStatus := periodStatusByKey[key]
-		expectRows := !isOptional && periodAmountByKey[key] > 0
+		periodAmt, hasMeta := periodAmountByKey[key]
+		// Skip CLOSED periods that ML's monthly summary already reports with 0 charges.
+		if hasMeta && strings.EqualFold(periodStatus, "CLOSED") && periodAmt <= 0 {
+			succeededPeriods++
+			continue
+		}
+		expectRows := !isOptional && periodAmt > 0
 		rows, truncated, err := p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, key, "BILL", periodStatus, expectRows, !isOptional)
+		if len(rows) > 0 {
+			appendPeriodRows(key, rows)
+		}
 		if err != nil {
 			if isOptional {
 				continue
@@ -1669,48 +1788,36 @@ func (p *Provider) searchOrdersFromBillingPeriodsWithMeta(
 		if !isOptional || len(rows) > 0 {
 			succeededPeriods++
 		}
-		periodSeen := make(map[int64]bool, len(rows))
-		for _, r := range rows {
-			if r.ChargeInfo.DetailID > 0 {
-				if !periodSeen[r.ChargeInfo.DetailID] {
-					periodSeen[r.ChargeInfo.DetailID] = true
-					out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+		if !isOptional && len(rows) == 0 && expectRows {
+			if strings.EqualFold(periodStatus, "CLOSED") && !p.isBillingRateLimited(accountKey) {
+				if cnRows, _, cnErr := p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, key, "CREDIT_NOTE", periodStatus, false, false); cnErr == nil {
+					for _, r := range cnRows {
+						if bonID := int64Val(r.ChargeInfo.ChargeBonifiedID); bonID > 0 {
+							bonifiedDetailIDs[bonID] = true
+						}
+					}
+					appendPeriodRows(key, cnRows)
 				}
-				if seenDetailIDs[r.ChargeInfo.DetailID] {
-					continue
-				}
-				seenDetailIDs[r.ChargeInfo.DetailID] = true
 			} else {
-				out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
+				creditNoteCandidates = append(creditNoteCandidates, key)
 			}
-			allRows = append(allRows, r)
 		}
+	}
 
-		// Only call CREDIT_NOTE if BILL unexpectedly returned 0 rows on a non-empty billed cycle
-		// (recovers from transient empty BILL responses without burning 5 req/min quota normally).
-		if isOptional || len(rows) > 0 || !expectRows || p.isBillingRateLimited(accountKey) {
-			continue
+	// Pass 2: Only after every BILL period has been fetched, probe CREDIT_NOTE for any billed
+	// period whose BILL unexpectedly returned 0 rows (when rate-limit budget allows).
+	for _, key := range creditNoteCandidates {
+		if p.isBillingRateLimited(accountKey) {
+			break
 		}
-
+		periodStatus := periodStatusByKey[key]
 		if cnRows, _, cnErr := p.fetchBillingPeriodDetailsWithOpts(ctx, accountKey, key, "CREDIT_NOTE", periodStatus, false, false); cnErr == nil {
 			for _, r := range cnRows {
 				if bonID := int64Val(r.ChargeInfo.ChargeBonifiedID); bonID > 0 {
 					bonifiedDetailIDs[bonID] = true
 				}
-				if r.ChargeInfo.DetailID > 0 {
-					if !periodSeen[r.ChargeInfo.DetailID] {
-						periodSeen[r.ChargeInfo.DetailID] = true
-						out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
-					}
-					if !seenDetailIDs[r.ChargeInfo.DetailID] {
-						seenDetailIDs[r.ChargeInfo.DetailID] = true
-						allRows = append(allRows, r)
-					}
-				} else {
-					out.RowsByPeriod[key] = append(out.RowsByPeriod[key], r)
-					allRows = append(allRows, r)
-				}
 			}
+			appendPeriodRows(key, cnRows)
 		}
 	}
 
@@ -1779,7 +1886,7 @@ func (p *Provider) fetchBillingPeriodDetails(ctx context.Context, accountKey, pe
 }
 
 func (p *Provider) fetchBillingPeriodDetailsWithOpts(ctx context.Context, accountKey, periodKey, docType, periodStatus string, expectRows, allowRetry429 bool) ([]billingDetailRow, bool, error) {
-	if cached, ok := p.getCachedBillingDetails(accountKey, periodKey, docType); ok {
+	if cached, ok := p.getCachedBillingDetails(ctx, accountKey, periodKey, docType); ok {
 		return cached, false, nil
 	}
 
@@ -1813,7 +1920,7 @@ func (p *Provider) fetchBillingPeriodDetailsWithOpts(ctx context.Context, accoun
 		}
 		if res.StatusCode == http.StatusNotFound {
 			if !expectRows {
-				p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, nil)
+				p.setCachedBillingDetails(ctx, accountKey, periodKey, docType, periodStatus, nil)
 			}
 			return out, false, nil
 		}
@@ -1878,7 +1985,7 @@ func (p *Provider) fetchBillingPeriodDetailsWithOpts(ctx context.Context, accoun
 			periodKey, docType, periodStatus, len(out), lastTotal, pagesFetched, truncated, partial206)
 	}
 	if !truncated && !partial206 && (len(out) > 0 || !expectRows) {
-		p.setCachedBillingDetails(accountKey, periodKey, docType, periodStatus, out)
+		p.setCachedBillingDetails(ctx, accountKey, periodKey, docType, periodStatus, out)
 	}
 	return out, truncated, nil
 }

@@ -19,6 +19,7 @@ import {
   MessageCircleQuestion,
   Package,
   Percent,
+  Receipt,
   RefreshCw,
   Search,
   ShieldAlert,
@@ -47,6 +48,7 @@ import {
   consolidateStoreReports,
 } from './marketplace-reports/consolidateReports';
 import { ListingCostModal } from './marketplace-reports/ListingCostModal';
+import { FixedCostsModal } from './marketplace-reports/FixedCostsModal';
 
 interface MarketplaceReportsPanelProps {
   tenantId?: number;
@@ -231,6 +233,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     item: HubListingMetric;
     marketplace: 'mercadolivre' | 'shopee';
   } | null>(null);
+  const [fixedCostsOpen, setFixedCostsOpen] = useState(false);
 
   // Pagination & filtering state for both listing tables
   const [perfSearch, setPerfSearch] = useState('');
@@ -796,6 +799,15 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
             >
               <Eye className="h-4 w-4" />
               {busy === 'preview_pdf' ? 'Abrindo...' : 'Visualizar PDF'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setFixedCostsOpen(true)}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-200 dark:hover:bg-chumbo-700"
+            >
+              <Receipt className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+              Custos Fixos
             </button>
           </div>
         </div>
@@ -1967,6 +1979,18 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         currency={report?.sales.currency_id || 'BRL'}
         onClose={() => setCostModalTarget(null)}
         onSaved={handleListingCostSaved}
+      />
+
+      <FixedCostsModal
+        open={fixedCostsOpen}
+        tenantId={tenantId}
+        onClose={() => setFixedCostsOpen(false)}
+        onChanged={() => {
+          onMessage({
+            type: 'success',
+            text: 'Custos fixos atualizados! Clique em "Gerar Diagnóstico" para recalcular o rateio do período.',
+          });
+        }}
       />
     </div>
   );

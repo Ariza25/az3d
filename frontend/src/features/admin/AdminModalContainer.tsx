@@ -17,7 +17,6 @@ import { useAuth } from '../../context/AuthContext';
 import {
   Package,
   ShoppingBag,
-  Calculator,
   Settings,
   BarChart3,
   Boxes,
@@ -72,7 +71,6 @@ const initialAdminSection = (): AdminSection => {
       'pipeline',
       'inventory',
       'filaments',
-      'pricing',
       'split_3mf',
       'settings',
       'marketplaces',
@@ -124,7 +122,7 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
   const loadTenantData = async (section: AdminSection = activeTab) => {
     if (!activeTenant) return;
     try {
-      if (['dashboard', 'products', 'inventory', 'pricing', 'marketplaces', 'marketplace_publisher'].includes(section)) {
+      if (['dashboard', 'products', 'inventory', 'marketplaces', 'marketplace_publisher'].includes(section)) {
         const prodData = await api.getAdminProducts(activeTenant.id);
         setProducts(prodData);
       }
@@ -299,10 +297,9 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
     { id: 'orders', label: 'Pedidos e envios', icon: <ShoppingBag className="h-4 w-4" />, badge: orders.length, group: 'Loja & Vendas' },
     { id: 'promotions', label: 'Cupons & Promoções', icon: <Tag className="h-4 w-4" />, group: 'Loja & Vendas' },
     { id: 'chat', label: 'Mensagens & Chat', icon: <MessageSquare className="h-4 w-4" />, badge: unreadChatCount > 0 ? unreadChatCount : undefined, group: 'Loja & Vendas' },
-    { id: 'pipeline', label: 'Pipeline 3D', icon: <Clock className="h-4 w-4" />, group: 'Produção & Custos' },
-    { id: 'inventory', label: 'Estoque', icon: <Package className="h-4 w-4" />, badge: lowStockItems.length > 0 ? lowStockItems.length : undefined, group: 'Produção & Custos' },
-    { id: 'filaments', label: 'Insumos 3D', icon: <Layers className="h-4 w-4" />, group: 'Produção & Custos' },
-    { id: 'pricing', label: 'Precificação', icon: <Calculator className="h-4 w-4" />, group: 'Produção & Custos' },
+    { id: 'pipeline', label: 'Pipeline 3D', icon: <Clock className="h-4 w-4" />, group: 'Produção & Estoque' },
+    { id: 'inventory', label: 'Estoque', icon: <Package className="h-4 w-4" />, badge: lowStockItems.length > 0 ? lowStockItems.length : undefined, group: 'Produção & Estoque' },
+    { id: 'filaments', label: 'Insumos 3D', icon: <Layers className="h-4 w-4" />, group: 'Produção & Estoque' },
     { id: 'marketplaces', label: 'Conexões & Sync', icon: <ShoppingCart className="h-4 w-4" />, group: 'Marketplaces' },
     { id: 'marketplace_publisher', label: 'Publicador & Moldes', icon: <Send className="h-4 w-4" />, group: 'Marketplaces' },
     { id: 'marketplace_reports', label: 'Relatórios & PDF', icon: <FileText className="h-4 w-4" />, group: 'Marketplaces' },

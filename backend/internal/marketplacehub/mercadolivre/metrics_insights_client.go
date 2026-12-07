@@ -96,7 +96,7 @@ func (p *Provider) buildBillingSummaryFromPeriods(
 
 	// Sequential queries per official ML billing guidance (never call /summary/details in parallel).
 	for _, pm := range selected {
-		if cached, ok := p.getCachedBillingSummary(accountKey, pm.Key); ok {
+		if cached, ok := p.getCachedBillingSummary(ctx, accountKey, pm.Key); ok {
 			out.TotalCharges += cached.TotalCharges
 			out.SaleFees += cached.SaleFees
 			out.ShippingCharges += cached.ShippingCharges
@@ -131,7 +131,7 @@ func (p *Provider) buildBillingSummaryFromPeriods(
 						periodSummary.TotalPaid = round2(paid)
 					}
 				}
-				p.setCachedBillingSummary(accountKey, pm.Key, pm.Status, periodSummary)
+				p.setCachedBillingSummary(ctx, accountKey, pm.Key, pm.Status, periodSummary)
 				out.TotalCharges += periodSummary.TotalCharges
 				out.SaleFees += periodSummary.SaleFees
 				out.ShippingCharges += periodSummary.ShippingCharges
@@ -279,7 +279,7 @@ func (p *Provider) buildBillingSummaryFromPeriods(
 		}
 
 		if summaryOK && !sumPartial206 && docOK {
-			p.setCachedBillingSummary(accountKey, pm.Key, pm.Status, periodSummary)
+			p.setCachedBillingSummary(ctx, accountKey, pm.Key, pm.Status, periodSummary)
 		}
 
 		out.TotalCharges += periodSummary.TotalCharges
@@ -847,17 +847,167 @@ func (p *Provider) GetItemReviewsSummary(ctx context.Context, accountKey, itemID
 	return p.GetItemReviewsSummaryWithCatalog(ctx, accountKey, itemID, itemTitle, "")
 }
 
-// GetItemReviewsSummaryWithCatalog calls GET /reviews/item/{item_id}?limit=10 (plus optional catalog_product_id)
+// GetItemReviewsSummaryWithCatalog calls GET /reviews/item/{item_id} (plus optional catalog_product_id)
 // to read buyer ratings, full text comments, purchased variation, and review media.
+// Includes defensive fallbacks when catalog_product_id or limit=10 is rejected or on transient 429.
 func (p *Provider) GetItemReviewsSummaryWithCatalog(ctx context.Context, accountKey, itemID, itemTitle, catalogProductID string) (*ItemReviewsSummary, error) {
-	path := fmt.Sprintf("/reviews/item/%s?limit=10", url.PathEscape(itemID))
-	if strings.TrimSpace(catalogProductID) != "" {
-		path += "&catalog_product_id=" + url.QueryEscape(strings.TrimSpace(catalogProductID))
+	catID := strings.TrimSpace(catalogProductID)
+
+	fetchOnce := func(path string) (*APIResponse, error) {
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		if err != nil {
+			return nil, err
+		}
+		if res.StatusCode == http.StatusTooManyRequests {
+			delay := 500 * time.Millisecond
+			if isLocalTestBaseURL(p.cfg.APIBaseURL) {
+				delay = 10 * time.Millisecond
+			}
+			if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+				return nil, sleepErr
+			}
+			return p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+		}
+		return res, nil
 	}
-	res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
+
+	buildPath := func(withLimit, withCatalog bool) string {
+		base := fmt.Sprintf("/reviews/item/%s", url.PathEscape(itemID))
+		q := url.Values{}
+		if withLimit {
+			q.Set("limit", "10")
+		}
+		if withCatalog && catID != "" {
+			q.Set("catalog_product_id", catID)
+		}
+		if enc := q.Encode(); enc != "" {
+			return base + "?" + enc
+		}
+		return base
+	}
+
+	parseReviews := func(raw []byte) (*ItemReviewsSummary, error) {
+		var payload struct {
+			Paging struct {
+				Total int `json:"total"`
+			} `json:"paging"`
+			RatingAverage float64 `json:"rating_average"`
+			Stars         float64 `json:"stars"`
+			RatingLevels  struct {
+				OneStar   int `json:"one_star"`
+				TwoStar   int `json:"two_star"`
+				ThreeStar int `json:"three_star"`
+				FourStar  int `json:"four_star"`
+				FiveStar  int `json:"five_star"`
+			} `json:"rating_levels"`
+			Reviews []struct {
+				Rate                int    `json:"rate"`
+				Title               string `json:"title"`
+				Content             string `json:"content"`
+				Comment             string `json:"comment"`
+				DateCreated         string `json:"date_created"`
+				AttributesVariation []struct {
+					AttributeName string `json:"attribute_name"`
+					ValueName     string `json:"value_name"`
+				} `json:"attributes_variation"`
+				Media []struct {
+					Type       string `json:"type"`
+					URL        string `json:"url"`
+					Thumbnail  string `json:"thumbnail"`
+					Variations []struct {
+						Size string `json:"size"`
+						URL  string `json:"url"`
+					} `json:"variations"`
+				} `json:"media"`
+			} `json:"reviews"`
+		}
+		if err := json.Unmarshal(raw, &payload); err != nil {
+			return nil, fmt.Errorf("decode ML item reviews: %w", err)
+		}
+		avg := payload.RatingAverage
+		if avg == 0 && payload.Stars > 0 {
+			avg = payload.Stars
+		}
+		levelSum := payload.RatingLevels.OneStar + payload.RatingLevels.TwoStar +
+			payload.RatingLevels.ThreeStar + payload.RatingLevels.FourStar + payload.RatingLevels.FiveStar
+		total := payload.Paging.Total
+		if total == 0 && levelSum > 0 {
+			total = levelSum
+		}
+		if total == 0 && len(payload.Reviews) > 0 {
+			total = len(payload.Reviews)
+		}
+		out := &ItemReviewsSummary{
+			RatingAverage: round2(avg),
+			TotalReviews:  total,
+		}
+		for _, r := range payload.Reviews {
+			text := strings.TrimSpace(firstNonEmpty(r.Content, r.Comment))
+			title := strings.TrimSpace(r.Title)
+			if title == "" && text == "" && r.Rate <= 0 {
+				continue
+			}
+			var varParts []string
+			for _, av := range r.AttributesVariation {
+				v := strings.TrimSpace(av.ValueName)
+				if v == "" {
+					continue
+				}
+				k := strings.TrimSpace(av.AttributeName)
+				if k != "" {
+					varParts = append(varParts, k+": "+v)
+				} else {
+					varParts = append(varParts, v)
+				}
+			}
+			var mediaURLs []string
+			for _, m := range r.Media {
+				var u string
+				if strings.EqualFold(m.Type, "photo") && len(m.Variations) > 0 {
+					u = strings.TrimSpace(m.Variations[0].URL)
+				}
+				if u == "" {
+					u = strings.TrimSpace(firstNonEmpty(m.Thumbnail, m.URL))
+				}
+				if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+					mediaURLs = append(mediaURLs, u)
+					if len(mediaURLs) >= 4 {
+						break
+					}
+				}
+			}
+			out.RecentReviews = append(out.RecentReviews, domain.ProductReviewHighlight{
+				ItemID:      itemID,
+				ItemTitle:   itemTitle,
+				Channel:     domain.MarketplaceMercadoLivre,
+				Rate:        r.Rate,
+				Title:       title,
+				Content:     text,
+				Variation:   strings.Join(varParts, " · "),
+				MediaURLs:   mediaURLs,
+				DateCreated: r.DateCreated,
+			})
+		}
+		return out, nil
+	}
+
+	res, err := fetchOnce(buildPath(true, catID != ""))
 	if err != nil {
 		return nil, err
 	}
+	// Fallback 1: if ML rejects limit=10 (400 Not valid limit), retry without limit param (uses ML default 5).
+	if res.StatusCode == http.StatusBadRequest {
+		if retryRes, retryErr := fetchOnce(buildPath(false, catID != "")); retryErr == nil && retryRes != nil {
+			res = retryRes
+		}
+	}
+	// Fallback 2: if catalog_product_id failed with 400/404, retry plain /reviews/item/{id}.
+	if catID != "" && (res.StatusCode == http.StatusBadRequest || res.StatusCode == http.StatusNotFound) {
+		if retryRes, retryErr := fetchOnce(buildPath(false, false)); retryErr == nil && retryRes != nil {
+			res = retryRes
+		}
+	}
+
 	if res.StatusCode == http.StatusNotFound {
 		return nil, nil
 	}
@@ -865,89 +1015,22 @@ func (p *Provider) GetItemReviewsSummaryWithCatalog(ctx context.Context, account
 		return nil, domain.NewUpstreamError(
 			domain.MarketplaceMercadoLivre,
 			res.StatusCode,
-			fmt.Sprintf("Falha ao consultar avaliações do anúncio '%s'.", itemID),
+			fmt.Sprintf("Falha ao consultar avaliações do anúncio '%s' (%s).", itemID, formatUpstreamDetail(res.StatusCode, res.RawBody, res.JSON)),
 			res.JSON,
 		)
 	}
-	var payload struct {
-		Paging struct {
-			Total int `json:"total"`
-		} `json:"paging"`
-		RatingAverage float64 `json:"rating_average"`
-		Reviews       []struct {
-			Rate                int    `json:"rate"`
-			Title               string `json:"title"`
-			Content             string `json:"content"`
-			DateCreated         string `json:"date_created"`
-			AttributesVariation []struct {
-				AttributeName string `json:"attribute_name"`
-				ValueName     string `json:"value_name"`
-			} `json:"attributes_variation"`
-			Media []struct {
-				Type       string `json:"type"`
-				URL        string `json:"url"`
-				Thumbnail  string `json:"thumbnail"`
-				Variations []struct {
-					Size string `json:"size"`
-					URL  string `json:"url"`
-				} `json:"variations"`
-			} `json:"media"`
-		} `json:"reviews"`
+
+	out, err := parseReviews(res.RawBody)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
-		return nil, fmt.Errorf("decode ML item reviews: %w", err)
-	}
-	out := &ItemReviewsSummary{
-		RatingAverage: round2(payload.RatingAverage),
-		TotalReviews:  payload.Paging.Total,
-	}
-	if out.TotalReviews == 0 && len(payload.Reviews) > 0 {
-		out.TotalReviews = len(payload.Reviews)
-	}
-	for _, r := range payload.Reviews {
-		if strings.TrimSpace(r.Title) == "" && strings.TrimSpace(r.Content) == "" && r.Rate <= 0 {
-			continue
-		}
-		var varParts []string
-		for _, av := range r.AttributesVariation {
-			v := strings.TrimSpace(av.ValueName)
-			if v == "" {
-				continue
-			}
-			k := strings.TrimSpace(av.AttributeName)
-			if k != "" {
-				varParts = append(varParts, k+": "+v)
-			} else {
-				varParts = append(varParts, v)
+	// Fallback 3: if querying with catalog_product_id returned 200 with 0 reviews, try item-level reviews.
+	if catID != "" && out.TotalReviews == 0 && len(out.RecentReviews) == 0 {
+		if retryRes, retryErr := fetchOnce(buildPath(false, false)); retryErr == nil && retryRes != nil && retryRes.StatusCode >= 200 && retryRes.StatusCode < 300 {
+			if fallbackOut, parseErr := parseReviews(retryRes.RawBody); parseErr == nil && (fallbackOut.TotalReviews > 0 || len(fallbackOut.RecentReviews) > 0) {
+				return fallbackOut, nil
 			}
 		}
-		var mediaURLs []string
-		for _, m := range r.Media {
-			var u string
-			if strings.EqualFold(m.Type, "photo") && len(m.Variations) > 0 {
-				u = strings.TrimSpace(m.Variations[0].URL)
-			}
-			if u == "" {
-				u = strings.TrimSpace(firstNonEmpty(m.Thumbnail, m.URL))
-			}
-			if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
-				mediaURLs = append(mediaURLs, u)
-				if len(mediaURLs) >= 4 {
-					break
-				}
-			}
-		}
-		out.RecentReviews = append(out.RecentReviews, domain.ProductReviewHighlight{
-			ItemID:      itemID,
-			ItemTitle:   itemTitle,
-			Channel:     domain.MarketplaceMercadoLivre,
-			Rate:        r.Rate,
-			Title:       strings.TrimSpace(r.Title),
-			Content:     strings.TrimSpace(r.Content),
-			Variation:   strings.Join(varParts, " · "),
-			MediaURLs:   mediaURLs,
-			DateCreated: r.DateCreated,
-		})
 	}
 	return out, nil
 }
