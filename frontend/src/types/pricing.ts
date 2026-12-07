@@ -302,3 +302,32 @@ export interface PricingScenarioResponse {
     projected_profit: number;
   }>;
 }
+
+export interface MarketplaceListingPricingLookup {
+  linked: boolean;
+  product?: any;
+  mapping?: any;
+  snapshot?: ProductPricingSnapshot | null;
+  defaults: TenantPricingSettings;
+}
+
+export interface MarketplaceListingPricingPayload {
+  provider: 'mercadolivre' | 'shopee' | 'amazon';
+  external_item_id: string;
+  external_title?: string;
+  external_sku?: string;
+  external_url?: string;
+  listing_price?: number;
+  save_as_defaults?: boolean;
+  pricing: PrintingPricingInput;
+}
+
+export interface MarketplaceListingPricingResponse {
+  product: any;
+  mapping: any;
+  snapshot: ProductPricingSnapshot;
+  defaults: TenantPricingSettings;
+  input: PrintingPricingInput;
+  result: PrintingPricingResult;
+  unit_cost: number;
+}

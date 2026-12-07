@@ -1,11 +1,49 @@
 package shopee
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"az3d-backend/internal/marketplacehub/config"
 	"az3d-backend/internal/marketplacehub/domain"
 )
+
+type mockShopeeStore struct {
+	tok *domain.OAuthToken
+}
+
+func (m *mockShopeeStore) Backend() string { return "memory" }
+func (m *mockShopeeStore) Close() error    { return nil }
+func (m *mockShopeeStore) SaveOAuthState(context.Context, domain.OAuthState) error {
+	return nil
+}
+func (m *mockShopeeStore) ConsumeOAuthState(context.Context, string, domain.MarketplaceID) (*domain.OAuthState, error) {
+	return nil, nil
+}
+func (m *mockShopeeStore) UpsertOAuthToken(_ context.Context, tok domain.OAuthToken) error {
+	cp := tok
+	m.tok = &cp
+	return nil
+}
+func (m *mockShopeeStore) GetOAuthToken(context.Context, domain.MarketplaceID, string) (*domain.OAuthToken, error) {
+	return m.tok, nil
+}
+func (m *mockShopeeStore) SaveTemplate(context.Context, domain.ListingTemplate) error { return nil }
+func (m *mockShopeeStore) GetTemplate(context.Context, string) (*domain.ListingTemplate, error) {
+	return nil, nil
+}
+func (m *mockShopeeStore) ListTemplates(context.Context, domain.MarketplaceID) ([]domain.ListingTemplate, error) {
+	return nil, nil
+}
+func (m *mockShopeeStore) DeleteTemplate(context.Context, string) error            { return nil }
+func (m *mockShopeeStore) SavePublishLog(context.Context, domain.PublishLog) error { return nil }
+func (m *mockShopeeStore) ListPublishLogs(context.Context, domain.MarketplaceID, int) ([]domain.PublishLog, error) {
+	return nil, nil
+}
 
 func TestParseReference_ShopeeFormats(t *testing.T) {
 	tests := []struct {
@@ -124,5 +162,331 @@ func TestSanitizeAndMergeShopeeTemplate(t *testing.T) {
 	}
 	if merged["gtin_code"] != "4006381333931" {
 		t.Errorf("gtin_code = %v", merged["gtin_code"])
+	}
+}
+
+func TestShopeeCancellationClassification_NoFalsePositive(t *testing.T) {
+	now := time.Now().UTC()
+	from := now.AddDate(0, 0, -30)
+
+	// 18 paid orders + 4 buyer/Pix-expired canceled orders = 22 total (18.18% raw, 0% seller-fault!)
+	details := make([]OrderDetail, 0, 22)
+	for i := 0; i < 18; i++ {
+		details = append(details, OrderDetail{
+			OrderSN:     "PAID_" + string(rune('A'+i)),
+			OrderStatus: "COMPLETED",
+			Currency:    "BRL",
+			CreateTime:  now.Unix(),
+			TotalAmount: 35.0,
+		})
+	}
+	details = append(details,
+		OrderDetail{OrderSN: "C1", OrderStatus: "CANCELLED", CancelBy: "system", CancelReason: "Unpaid"},
+		OrderDetail{OrderSN: "C2", OrderStatus: "CANCELLED", CancelBy: "buyer", CancelReason: "Need to change delivery address"},
+		OrderDetail{OrderSN: "C3", OrderStatus: "UNPAID"},
+		OrderDetail{OrderSN: "C4", OrderStatus: "CANCELLED", CancelBy: "system", CancelReason: "Payment failed (Pix expired)"},
+	)
+
+	sales, _, _, cancels := buildShopeeSales(details, nil, from, now)
+	if cancels.TotalCanceled != 4 {
+		t.Fatalf("TotalCanceled = %d, want 4", cancels.TotalCanceled)
+	}
+	if cancels.SellerFaultCanceled != 0 {
+		t.Fatalf("SellerFaultCanceled = %d, want 0", cancels.SellerFaultCanceled)
+	}
+
+	// Case A: get_shop_performance loaded with 0% official rates -> MUST stay 0% (no 18.2% overwrite!)
+	perfLoaded := ShopPerformance{Loaded: true, HasNonFulfillRate: true, HasCancellationRate: true, NonFulfillRate: 0, CancellationRate: 0}
+	sellerA := buildShopeeSellerProfile("12345", "AZ3D", ShopInfo{ShopName: "AZ3D"}, perfLoaded, sales, cancels)
+	if sellerA.CancellationsRate != 0 || sellerA.ClaimsRate != 0 {
+		t.Fatalf("expected 0%% cancellation/NFR when official perf=0%%, got canc=%.4f nfr=%.4f", sellerA.CancellationsRate, sellerA.ClaimsRate)
+	}
+
+	// Case B: get_shop_performance failed -> fallback must ONLY count seller-fault cancellations (0%)
+	sellerB := buildShopeeSellerProfile("12345", "AZ3D", ShopInfo{ShopName: "AZ3D"}, ShopPerformance{}, sales, cancels)
+	if sellerB.CancellationsRate != 0 || sellerB.ClaimsRate != 0 {
+		t.Fatalf("expected 0%% fallback rate for buyer/Pix cancellations, got canc=%.4f nfr=%.4f", sellerB.CancellationsRate, sellerB.ClaimsRate)
+	}
+	recs := BuildRecommendations(domain.StoreMetricsReport{Seller: sellerB, Sales: sales})
+	for _, rec := range recs {
+		if rec.Category == "Cumprimento de Pedidos" {
+			t.Fatalf("unexpected false-positive NFR alert for Pix/buyer cancellations: %+v", rec)
+		}
+	}
+
+	// Case C: Real seller-fault cancellation (out of stock) IS counted
+	detailsWithFault := append(details, OrderDetail{OrderSN: "S1", OrderStatus: "CANCELLED", CancelBy: "seller", CancelReason: "Out of stock"})
+	salesC, _, _, cancelsC := buildShopeeSales(detailsWithFault, nil, from, now)
+	if cancelsC.SellerFaultCanceled != 1 {
+		t.Fatalf("SellerFaultCanceled = %d, want 1", cancelsC.SellerFaultCanceled)
+	}
+	sellerC := buildShopeeSellerProfile("12345", "AZ3D", ShopInfo{ShopName: "AZ3D"}, ShopPerformance{}, salesC, cancelsC)
+	if sellerC.CancellationsCount != 1 || sellerC.CancellationsRate <= 0 {
+		t.Fatalf("expected seller-fault cancellation to be tracked, got count=%d rate=%.4f", sellerC.CancellationsCount, sellerC.CancellationsRate)
+	}
+}
+
+func TestShopeeAutoBoost_Top5AndCooldown(t *testing.T) {
+	var boostedSent []int64
+	boostCalls := 0
+	mockBoostedSlots := []map[string]any{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/product/get_boosted_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_list": mockBoostedSlots},
+			})
+		case "/api/v2/product/get_item_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item": []map[string]any{
+						{"item_id": 101}, {"item_id": 102}, {"item_id": 103},
+						{"item_id": 104}, {"item_id": 105}, {"item_id": 106}, {"item_id": 107},
+					},
+					"total_count":   7,
+					"has_next_page": false,
+				},
+			})
+		case "/api/v2/product/get_item_base_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item_list": []map[string]any{
+						{"item_id": 101, "item_name": "Vaso 1 (sem estoque)", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 0}}}},
+						{"item_id": 102, "item_name": "Kit 3 Vasos", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 12}}}},
+						{"item_id": 103, "item_name": "Vaso Meditando", "has_model": true},
+						{"item_id": 104, "item_name": "Vaso Cafezinho", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 10}}}},
+						{"item_id": 105, "item_name": "Vaso Coração", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 8}}}},
+						{"item_id": 106, "item_name": "Vaso Livro", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 5}}}},
+						{"item_id": 107, "item_name": "Item Menos Vendido", "stock_info_v2": map[string]any{"seller_stock": []any{map[string]any{"stock": 20}}}},
+					},
+				},
+			})
+		case "/api/v2/product/get_model_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"model": []map[string]any{
+						{"model_id": 9001, "status": "MODEL_NORMAL", "price_info": []any{map[string]any{"current_price": 25.90}}, "stock_info_v2": map[string]any{"summary_info": map[string]any{"total_available_stock": 20}}},
+						{"model_id": 9002, "status": "MODEL_NORMAL", "price_info": []any{map[string]any{"current_price": 25.90}}, "stock_info_v2": map[string]any{"summary_info": map[string]any{"total_available_stock": 23}}},
+					},
+				},
+			})
+		case "/api/v2/product/get_item_extra_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item_list": []map[string]any{
+						{"item_id": 101, "sale": 99, "views": 5000}, // out of stock -> MUST be skipped
+						{"item_id": 102, "sale": 40, "views": 1200},
+						{"item_id": 103, "sale": 35, "views": 2000},
+						{"item_id": 104, "sale": 28, "views": 900},
+						{"item_id": 105, "sale": 21, "views": 800},
+						{"item_id": 106, "sale": 14, "views": 600},
+						{"item_id": 107, "sale": 2, "views": 100},
+					},
+				},
+			})
+		case "/api/v2/product/boost_item":
+			boostCalls++
+			var body struct {
+				ItemIDList []int64 `json:"item_id_list"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			boostedSent = body.ItemIDList
+			succ := make([]map[string]any, 0, len(body.ItemIDList))
+			for _, id := range body.ItemIDList {
+				succ = append(succ, map[string]any{"item_id": id, "cooldown_second": 14400})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"success_list": succ, "failure_list": []any{}},
+			})
+		default:
+			t.Fatalf("unexpected Shopee path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_1",
+			AccessToken: "tok_test",
+			SellerID:    "555666",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	// Run 1: 5 free slots -> should boost items 102, 103, 104, 105, 106 (skipping out-of-stock 101 and low-sales 107)
+	res, err := p.RunAutoBoost(context.Background(), AutoBoostOptions{
+		AccountKey: "tenant_1",
+		Mode:       "top_sales",
+		MaxItems:   5,
+	})
+	if err != nil {
+		t.Fatalf("RunAutoBoost failed: %v", err)
+	}
+	if res.Status != "boosted" || len(res.BoostedNow) != 5 || boostCalls != 1 {
+		t.Fatalf("unexpected Run 1 result: status=%s boosted=%d calls=%d", res.Status, len(res.BoostedNow), boostCalls)
+	}
+	wantIDs := []int64{102, 103, 104, 105, 106}
+	for i, want := range wantIDs {
+		if boostedSent[i] != want {
+			t.Fatalf("boostedSent[%d] = %d, want %d (full=%v)", i, boostedSent[i], want, boostedSent)
+		}
+	}
+
+	// Run 2: all 5 slots already in cooldown -> MUST NOT call boost_item again
+	for _, id := range wantIDs {
+		mockBoostedSlots = append(mockBoostedSlots, map[string]any{"item_id": id, "cooldown_second": 14200})
+	}
+	res2, err := p.RunAutoBoost(context.Background(), AutoBoostOptions{
+		AccountKey: "tenant_1",
+		Mode:       "top_sales",
+		MaxItems:   5,
+	})
+	if err != nil {
+		t.Fatalf("RunAutoBoost cooldown failed: %v", err)
+	}
+	if res2.Status != "cooldown" || boostCalls != 1 || res2.NextAvailableInSec != 14200 {
+		t.Fatalf("expected cooldown skip without calling boost_item, got status=%s calls=%d next=%d", res2.Status, boostCalls, res2.NextAvailableInSec)
+	}
+}
+
+func TestShopeeVariationHydration_ModelListStockAndPrice(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/product/get_model_list":
+			if r.URL.Query().Get("item_id") != "58271552758" {
+				t.Fatalf("unexpected item_id: %s", r.URL.Query().Get("item_id"))
+			}
+			// Exact structure from Shopee v2 get_model_list for a 5-color variation listing (6+9+10+8+10 = 43 un., R$ 25,90)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"model": []map[string]any{
+						{
+							"model_id":   209196278287,
+							"model_sku":  "VASO-REZ-BEG",
+							"status":     "MODEL_NORMAL",
+							"price_info": []any{map[string]any{"original_price": 29.90, "current_price": 25.90}},
+							"stock_info_v2": map[string]any{
+								"summary_info": map[string]any{"total_available_stock": 6},
+								"seller_stock": []any{map[string]any{"stock": 6}},
+							},
+						},
+						{
+							"model_id":   209196278288,
+							"model_sku":  "VASO-REZ-BRA",
+							"status":     "MODEL_NORMAL",
+							"price_info": []any{map[string]any{"original_price": 29.90, "current_price": 25.90}},
+							"stock_info_v2": map[string]any{
+								"summary_info": map[string]any{"total_available_stock": 9},
+								"seller_stock": []any{map[string]any{"stock": 9}},
+							},
+						},
+						{
+							"model_id":   209196278289,
+							"model_sku":  "VASO-REZ-PRE",
+							"status":     "MODEL_NORMAL",
+							"price_info": []any{map[string]any{"original_price": 29.90, "current_price": 25.90}},
+							"stock_info_v2": map[string]any{
+								"summary_info": map[string]any{"total_available_stock": 10},
+								"seller_stock": []any{map[string]any{"stock": 10}},
+							},
+						},
+						{
+							"model_id":   209196278290,
+							"model_sku":  "VASO-REZ-VER",
+							"status":     "MODEL_NORMAL",
+							"price_info": []any{map[string]any{"original_price": 29.90, "current_price": 25.90}},
+							"stock_info_v2": map[string]any{
+								"summary_info": map[string]any{"total_available_stock": 8},
+								"seller_stock": []any{map[string]any{"stock": 8}},
+							},
+						},
+						{
+							"model_id":   209196278291,
+							"model_sku":  "VASO-REZ-CIN",
+							"status":     "MODEL_NORMAL",
+							"price_info": []any{map[string]any{"original_price": 29.90, "current_price": 25.90}},
+							"stock_info_v2": map[string]any{
+								"summary_info": map[string]any{"total_available_stock": 10},
+								"seller_stock": []any{map[string]any{"stock": 10}},
+							},
+						},
+					},
+				},
+			})
+		default:
+			t.Fatalf("unexpected Shopee path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_1",
+			AccessToken: "tok_test",
+			SellerID:    "555666",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	// Shopee get_item_base_info omits price_info and stock_info_v2 on items with has_model=true
+	baseItems := []map[string]any{
+		{
+			"item_id":     float64(58271552758),
+			"item_name":   "Vaso Cachepot Fofinho Meditando Para Suculentas e Cactos Decorativo",
+			"item_status": "NORMAL",
+			"has_model":   true,
+			"image":       map[string]any{"image_id_list": []any{"i1", "i2", "i3", "i4", "i5", "i6"}},
+			"description": "Vaso decorativo em impressão 3D com acabamento premium em PLA, ideal para suculentas e cactos pequenos.",
+			"logistic_info": []any{
+				map[string]any{"enabled": true, "is_free": false},
+			},
+		},
+	}
+
+	hydrated := p.HydrateItemsWithModelInfo(context.Background(), "tenant_1", baseItems)
+	if hydrated != 1 {
+		t.Fatalf("HydrateItemsWithModelInfo hydrated = %d, want 1", hydrated)
+	}
+
+	lm := parseShopeeListing(baseItems[0], map[int64]ItemExtraInfo{58271552758: {ItemID: 58271552758, Sale: 7, Views: 12900}}, nil, nil, "555666")
+	if lm.AvailableQuantity != 43 {
+		t.Fatalf("AvailableQuantity = %d, want 43", lm.AvailableQuantity)
+	}
+	if lm.Price != 25.90 {
+		t.Fatalf("Price = %.2f, want 25.90", lm.Price)
+	}
+	if lm.RegularPrice != 29.90 || lm.PromoPrice != 25.90 {
+		t.Fatalf("RegularPrice/PromoPrice = %.2f/%.2f, want 29.90/25.90", lm.RegularPrice, lm.PromoPrice)
+	}
+	if lm.SellerSKU != "VASO-REZ-BEG" {
+		t.Fatalf("SellerSKU = %q, want VASO-REZ-BEG", lm.SellerSKU)
+	}
+	for _, reason := range lm.AttentionReasons {
+		if reason == "Estoque zerado em anúncio ativo" || reason == "Estoque crítico (0 un.)" {
+			t.Fatalf("unexpected false-positive stock alert: %v", lm.AttentionReasons)
+		}
 	}
 }

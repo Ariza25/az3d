@@ -357,3 +357,103 @@ func TestParse3MF_BambuMultiFilamentAndMeters(t *testing.T) {
 		t.Errorf("Esperado peso somado de 51g, obtido %v", parsed.ProductWeightGrams)
 	}
 }
+
+func TestParse3MF_BambuJSONArraysAndBuildTransform(t *testing.T) {
+	buf := new(bytes.Buffer)
+	zw := zip.NewWriter(buf)
+
+	// Bambu Studio stores many settings as 1-element JSON arrays
+	projSettings := `{
+  "layer_height": "0.12",
+  "wall_loops": "2",
+  "sparse_infill_density": "5%",
+  "filament_type": ["PLA"],
+  "filament_density": ["1.24"],
+  "nozzle_diameter": ["0.4"],
+  "nozzle_temperature": ["220"],
+  "hot_plate_temp": ["60"],
+  "outer_wall_speed": ["60"],
+  "enable_support": "1",
+  "printer_model": "Bambu Lab A1 mini"
+}`
+	f1, _ := zw.Create("Metadata/project_settings.config")
+	_, _ = f1.Write([]byte(projSettings))
+
+	rootModel := `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06">
+  <resources>
+    <object id="2" type="model">
+      <components>
+        <component p:path="/3D/Objects/object_1.model" objectid="1" transform="1 0 0 0 1 0 0 0 1 0 0 0"/>
+      </components>
+    </object>
+  </resources>
+  <build>
+    <item objectid="2" transform="1.05 0 0 0 1.05 0 0 0 1 90 90 30" printable="1"/>
+  </build>
+</model>`
+	f2, _ := zw.Create("3D/3dmodel.model")
+	_, _ = f2.Write([]byte(rootModel))
+
+	// 100x100x50mm box scaled by 1.05x in X and Y => 105x105x50mm
+	objModel := `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+  <resources>
+    <object id="1" type="model">
+      <mesh>
+        <vertices>
+          <vertex x="0" y="0" z="0"/>
+          <vertex x="100" y="0" z="0"/>
+          <vertex x="100" y="100" z="0"/>
+          <vertex x="0" y="100" z="0"/>
+          <vertex x="0" y="0" z="50"/>
+          <vertex x="100" y="0" z="50"/>
+          <vertex x="100" y="100" z="50"/>
+          <vertex x="0" y="100" z="50"/>
+        </vertices>
+        <triangles>
+          <triangle v1="0" v2="2" v3="1"/>
+          <triangle v1="0" v2="3" v3="2"/>
+          <triangle v1="4" v2="5" v3="6"/>
+          <triangle v1="4" v2="6" v3="7"/>
+          <triangle v1="0" v2="1" v3="5"/>
+          <triangle v1="0" v2="5" v3="4"/>
+          <triangle v1="2" v2="3" v3="7"/>
+          <triangle v1="2" v2="7" v3="6"/>
+          <triangle v1="0" v2="4" v3="7"/>
+          <triangle v1="0" v2="7" v3="3"/>
+          <triangle v1="1" v2="2" v3="6"/>
+          <triangle v1="1" v2="6" v3="5"/>
+        </triangles>
+      </mesh>
+    </object>
+  </resources>
+</model>`
+	f3, _ := zw.Create("3D/Objects/object_1.model")
+	_, _ = f3.Write([]byte(objModel))
+	_ = zw.Close()
+
+	raw := buf.Bytes()
+	parsed, err := Parse3MF(bytes.NewReader(raw), int64(len(raw)), "vaso_projeto.3mf")
+	if err != nil {
+		t.Fatalf("Parse3MF falhou: %v", err)
+	}
+	if !parsed.IsEstimated || parsed.EstimationSource != "geometry_estimate" {
+		t.Errorf("Esperado IsEstimated=true e source=geometry_estimate, obtido %v / %s", parsed.IsEstimated, parsed.EstimationSource)
+	}
+	if parsed.DimXMm != 105.0 || parsed.DimYMm != 105.0 || parsed.DimZMm != 50.0 {
+		t.Errorf("Esperado 105x105x50mm após transform, obtido %.1f x %.1f x %.1f", parsed.DimXMm, parsed.DimYMm, parsed.DimZMm)
+	}
+	if parsed.Settings.Others.NozzleDiameter != "0.4mm" {
+		t.Errorf("Esperado nozzle_diameter 0.4mm sem colchetes, obtido %q", parsed.Settings.Others.NozzleDiameter)
+	}
+	if parsed.Settings.Others.NozzleTemperature != "220 °C" {
+		t.Errorf("Esperado nozzle_temperature 220 °C sem colchetes, obtido %q", parsed.Settings.Others.NozzleTemperature)
+	}
+	if parsed.Settings.Speed.OuterWallSpeed != "60 mm/s" {
+		t.Errorf("Esperado outer_wall_speed 60 mm/s sem colchetes, obtido %q", parsed.Settings.Speed.OuterWallSpeed)
+	}
+	if parsed.SupportWeightGrams <= 0 {
+		t.Errorf("Esperado estimativa de suporte > 0 quando enable_support=1, obtido %v", parsed.SupportWeightGrams)
+	}
+}

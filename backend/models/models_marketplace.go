@@ -283,3 +283,20 @@ type MarketplaceTrendingKeyword struct {
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }
+
+// ShopeeAutoBoostConfig persists per-tenant automatic 4-hour Shopee item boost preferences and status.
+type ShopeeAutoBoostConfig struct {
+	ID             uint       `gorm:"primaryKey" json:"id"`
+	TenantID       uint       `gorm:"not null;uniqueIndex:idx_shopee_autoboost_tenant" json:"tenant_id"`
+	Enabled        bool       `gorm:"default:false" json:"enabled"`
+	Mode           string     `gorm:"size:30;default:'top_sales'" json:"mode"` // "top_sales" or "manual"
+	MaxItems       int        `gorm:"default:5" json:"max_items"`
+	PinnedItemIDs  string     `gorm:"type:text" json:"-"`
+	LastRunAt      *time.Time `json:"last_run_at,omitempty"`
+	LastStatus     string     `gorm:"size:40;default:'idle'" json:"last_status"`
+	LastMessage    string     `gorm:"type:text" json:"last_message"`
+	LastResultJSON string     `gorm:"type:text" json:"-"`
+	NextEligibleAt *time.Time `json:"next_eligible_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}

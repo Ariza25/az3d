@@ -1,67 +1,112 @@
 package handlers
 
 import (
-	"log"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 
 	"az3d-backend/internal/marketplaces/amazon"
-	"az3d-backend/internal/marketplaces/crawler"
 	"az3d-backend/internal/marketplaces/mercadolivre"
 	"az3d-backend/internal/marketplaces/shopee"
-	"az3d-backend/internal/marketplaces/worker"
 
 	"github.com/gin-gonic/gin"
 )
 
-// GetMLTrends returns current search trends in Mercado Livre, Shopee, or Amazon
+type trendingKeywordResponse struct {
+	Keyword     string `json:"keyword"`
+	URL         string `json:"url,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Rank        int    `json:"rank"`
+	Status      string `json:"status"`
+	SearchVol   int    `json:"search_vol"`
+	VolumeTrend []int  `json:"volume_trend"`
+	Source      string `json:"source,omitempty"`
+}
+
+func (h *MarketplaceHandler) fetchOfficialOrReferenceTrends(c *gin.Context, provider, categoryID string) ([]trendingKeywordResponse, error) {
+	ctx := c.Request.Context()
+	switch provider {
+	case "shopee":
+		conn := shopee.New()
+		shTrends, err := conn.FetchTrends(ctx, categoryID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]trendingKeywordResponse, 0, len(shTrends))
+		for _, t := range shTrends {
+			out = append(out, trendingKeywordResponse{
+				Keyword:     t.Keyword,
+				URL:         "https://shopee.com.br/search?keyword=" + url.QueryEscape(t.Keyword),
+				Category:    t.Category,
+				Rank:        t.Rank,
+				Status:      t.Status,
+				SearchVol:   t.SearchVol,
+				VolumeTrend: t.VolumeTrend,
+				Source:      t.Source,
+			})
+		}
+		return out, nil
+	case "amazon":
+		conn := amazon.New()
+		amzTrends, err := conn.FetchTrends(ctx, categoryID)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]trendingKeywordResponse, 0, len(amzTrends))
+		for _, t := range amzTrends {
+			out = append(out, trendingKeywordResponse{
+				Keyword:     t.Keyword,
+				URL:         "https://www.amazon.com.br/s?k=" + url.QueryEscape(t.Keyword),
+				Category:    t.Category,
+				Rank:        t.Rank,
+				Status:      t.Status,
+				SearchVol:   t.SearchVol,
+				VolumeTrend: t.VolumeTrend,
+				Source:      "reference_catalog",
+			})
+		}
+		return out, nil
+	default:
+		tenantID := getTenantID(c)
+		var meliToken string
+		if tenantID > 0 {
+			if account, err := getOrCreateMercadoLivreAccount(tenantID); err == nil && account.IsConnected {
+				_ = h.ensureFreshMarketplaceToken(ctx, &account)
+				meliToken = account.AccessToken
+			}
+		}
+		conn := mercadolivre.New()
+		mlTrends, err := conn.FetchTrendsWithToken(ctx, categoryID, meliToken)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]trendingKeywordResponse, 0, len(mlTrends))
+		for _, t := range mlTrends {
+			out = append(out, trendingKeywordResponse{
+				Keyword:     t.Keyword,
+				URL:         t.URL,
+				Category:    t.Category,
+				Rank:        t.Rank,
+				Status:      t.Status,
+				SearchVol:   t.SearchVol,
+				VolumeTrend: t.VolumeTrend,
+				Source:      t.Source,
+			})
+		}
+		return out, nil
+	}
+}
+
+// GetMLTrends returns current search trends via official API (when authenticated) or local reference catalog.
 func (h *MarketplaceHandler) GetMLTrends(c *gin.Context) {
 	provider := strings.ToLower(c.Query("provider"))
 	if provider == "" {
 		provider = "mercadolivre"
 	}
 	categoryID := c.Query("category")
-	tenantID := getTenantID(c)
 
-	var meliToken string
-	if tenantID > 0 {
-		if account, err := getOrCreateMercadoLivreAccount(tenantID); err == nil && account.IsConnected {
-			_ = h.ensureFreshMarketplaceToken(c.Request.Context(), &account)
-			meliToken = account.AccessToken
-		}
-	}
-
-	w := worker.GetGlobalWorker()
-	var trends []crawler.TrendingKeyword
-	var err error
-	if w != nil {
-		trends, err = w.GetCachedTrends(c.Request.Context(), provider, categoryID, meliToken)
-	} else {
-		if provider == "shopee" {
-			trends, err = crawler.FetchShopeeTrends(c.Request.Context(), categoryID)
-		} else if provider == "amazon" {
-			conn := amazon.New()
-			amzTrends, amzErr := conn.FetchTrends(c.Request.Context(), categoryID)
-			err = amzErr
-			for _, at := range amzTrends {
-				trends = append(trends, crawler.TrendingKeyword{
-					Keyword:     at.Keyword,
-					Category:    at.Category,
-					Rank:        at.Rank,
-					Status:      at.Status,
-					SearchVol:   at.SearchVol,
-					VolumeTrend: at.VolumeTrend,
-					URL:         "https://www.amazon.com.br/s?k=" + url.QueryEscape(at.Keyword),
-					Source:      "amazon_catalog",
-				})
-			}
-		} else {
-			trends, err = crawler.FetchMercadoLivreTrends(c.Request.Context(), categoryID, meliToken)
-		}
-	}
-
+	trends, err := h.fetchOfficialOrReferenceTrends(c, provider, categoryID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Falha ao buscar tendências: " + err.Error()})
 		return
@@ -74,39 +119,26 @@ func (h *MarketplaceHandler) GetMLTrends(c *gin.Context) {
 	})
 }
 
-// RefreshMarketplaceTrends triggers immediate on-demand re-crawl of marketplace trends
+// RefreshMarketplaceTrends refreshes marketplace trends using official API endpoints only (no web scraping/crawler).
 func (h *MarketplaceHandler) RefreshMarketplaceTrends(c *gin.Context) {
 	provider := strings.ToLower(c.Query("provider"))
 	if provider == "" {
 		provider = "mercadolivre"
 	}
 	categoryID := c.Query("category")
-	tenantID := getTenantID(c)
 
-	var meliToken string
-	if tenantID > 0 {
-		if account, err := getOrCreateMercadoLivreAccount(tenantID); err == nil && account.IsConnected {
-			_ = h.ensureFreshMarketplaceToken(c.Request.Context(), &account)
-			meliToken = account.AccessToken
-		}
-	}
-
-	w := worker.GetGlobalWorker()
-	if w != nil {
-		if err := w.RefreshAll(c.Request.Context(), meliToken); err != nil {
-			log.Printf("[RefreshMarketplaceTrends] Aviso durante atualização: %v", err)
-		}
-		trends, _ := w.GetCachedTrends(c.Request.Context(), provider, categoryID, meliToken)
-		c.JSON(http.StatusOK, gin.H{
-			"message":  "Tendências atualizadas com sucesso em tempo real",
-			"provider": provider,
-			"category": categoryID,
-			"trends":   trends,
-		})
+	trends, err := h.fetchOfficialOrReferenceTrends(c, provider, categoryID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Falha ao atualizar tendências: " + err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "Worker não inicializado"})
+	c.JSON(http.StatusOK, gin.H{
+		"message":  "Tendências atualizadas via API oficial",
+		"provider": provider,
+		"category": categoryID,
+		"trends":   trends,
+	})
 }
 
 // GetMLSearchInsights returns detailed competitor and price analysis for a keyword

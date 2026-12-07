@@ -58,6 +58,8 @@ type Config struct {
 	SMTPTLSMode                string
 	HTTPWriteTimeout           int
 	MarketplaceWebhooksEnabled bool
+	CronSecret                 string
+	ShopeeAutoBoostIntervalMin int
 }
 
 func LoadConfig() *Config {
@@ -123,6 +125,8 @@ func LoadConfig() *Config {
 		SMTPFrom:                   getEnv("SMTP_FROM", "AZ3D Studio <nao-responda@az3dstudio.com.br>"),
 		SMTPTLSMode:                strings.ToLower(getEnv("SMTP_TLS_MODE", "starttls")),
 		HTTPWriteTimeout:           getEnvInt("HTTP_WRITE_TIMEOUT", 180),
+		CronSecret:                 getEnv("CRON_SECRET", ""),
+		ShopeeAutoBoostIntervalMin: getEnvIntAllowZero("SHOPEE_AUTO_BOOST_INTERVAL_MINUTES", 0),
 	}
 	cfg.validate()
 	return cfg

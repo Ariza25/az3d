@@ -8,8 +8,6 @@ import (
 	"os"
 	"sort"
 	"strings"
-
-	"az3d-backend/internal/marketplaces/crawler"
 )
 
 type MLTrendKeyword struct {
@@ -20,6 +18,7 @@ type MLTrendKeyword struct {
 	Status      string `json:"status"` // "hot", "rising", "stable"
 	SearchVol   int    `json:"search_vol"`
 	VolumeTrend []int  `json:"volume_trend"`
+	Source      string `json:"source,omitempty"`
 }
 
 type MLCompetitorItem struct {
@@ -98,37 +97,39 @@ func (c *Connector) FetchTrendsWithToken(ctx context.Context, categoryID string,
 		baseURL = "https://api.mercadolibre.com"
 	}
 
-	endpoint := baseURL + "/sites/MLB/trends/search"
-	if categoryID != "" {
-		endpoint = fmt.Sprintf("%s/categories/%s/trends", baseURL, url.PathEscape(categoryID))
-	}
-
-	var rawTrends []struct {
-		Keyword string `json:"keyword"`
-		URL     string `json:"url"`
-	}
-
-	err := c.getJSON(ctx, endpoint, token, &rawTrends)
-	if err == nil && len(rawTrends) > 0 {
-		trends := make([]MLTrendKeyword, 0, len(rawTrends))
-		for idx, t := range rawTrends {
-			status := "stable"
-			if idx < 5 {
-				status = "hot"
-			} else if idx < 15 {
-				status = "rising"
-			}
-			trends = append(trends, MLTrendKeyword{
-				Keyword:     t.Keyword,
-				URL:         t.URL,
-				Category:    categoryID,
-				Rank:        idx + 1,
-				Status:      status,
-				SearchVol:   15000 - (idx * 450),
-				VolumeTrend: generateTrendCurve(idx + 1),
-			})
+	if strings.TrimSpace(token) != "" {
+		endpoint := baseURL + "/sites/MLB/trends/search"
+		if categoryID != "" && categoryID != "all" {
+			endpoint = fmt.Sprintf("%s/categories/%s/trends", baseURL, url.PathEscape(categoryID))
 		}
-		return trends, nil
+
+		var rawTrends []struct {
+			Keyword string `json:"keyword"`
+			URL     string `json:"url"`
+		}
+
+		if err := c.getJSON(ctx, endpoint, token, &rawTrends); err == nil && len(rawTrends) > 0 {
+			trends := make([]MLTrendKeyword, 0, len(rawTrends))
+			for idx, t := range rawTrends {
+				status := "stable"
+				if idx < 5 {
+					status = "hot"
+				} else if idx < 15 {
+					status = "rising"
+				}
+				trends = append(trends, MLTrendKeyword{
+					Keyword:     t.Keyword,
+					URL:         t.URL,
+					Category:    categoryID,
+					Rank:        idx + 1,
+					Status:      status,
+					SearchVol:   15000 - (idx * 450),
+					VolumeTrend: generateTrendCurve(idx + 1),
+					Source:      "official_api",
+				})
+			}
+			return trends, nil
+		}
 	}
 
 	// Curated high-demand 3D printing and geek/decor trends fallback
@@ -166,7 +167,19 @@ func (c *Connector) FetchTrendsWithToken(ctx context.Context, categoryID string,
 			Status:      status,
 			SearchVol:   28000 - (idx * 1600),
 			VolumeTrend: generateTrendCurve(idx + 1),
+			Source:      "reference_catalog",
 		})
+	}
+	if categoryID != "" && categoryID != "all" {
+		filtered := make([]MLTrendKeyword, 0, len(fallbackTrends))
+		for _, t := range fallbackTrends {
+			if strings.EqualFold(t.Category, categoryID) {
+				filtered = append(filtered, t)
+			}
+		}
+		if len(filtered) > 0 {
+			return filtered, nil
+		}
 	}
 	return fallbackTrends, nil
 }
@@ -211,160 +224,86 @@ func (c *Connector) FetchSearchInsightsWithToken(ctx context.Context, query stri
 		} `json:"results"`
 	}
 
-	err := c.getJSON(ctx, searchURL, token, &rawResp)
-	if err == nil && len(rawResp.Results) > 0 {
-		var totalPrice float64
-		minPrice := rawResp.Results[0].Price
-		maxPrice := rawResp.Results[0].Price
-		freeShipCount := 0
-		liderCount := 0
-		fullCount := 0
-		solds := make([]int, 0, len(rawResp.Results))
-		competitors := make([]MLCompetitorItem, 0, len(rawResp.Results))
+	if strings.TrimSpace(token) != "" {
+		err := c.getJSON(ctx, searchURL, token, &rawResp)
+		if err == nil && len(rawResp.Results) > 0 {
+			var totalPrice float64
+			minPrice := rawResp.Results[0].Price
+			maxPrice := rawResp.Results[0].Price
+			freeShipCount := 0
+			liderCount := 0
+			fullCount := 0
+			solds := make([]int, 0, len(rawResp.Results))
+			competitors := make([]MLCompetitorItem, 0, len(rawResp.Results))
 
-		for _, item := range rawResp.Results {
-			totalPrice += item.Price
-			if item.Price < minPrice && item.Price > 0 {
-				minPrice = item.Price
-			}
-			if item.Price > maxPrice {
-				maxPrice = item.Price
-			}
-			if item.Shipping.FreeShipping {
-				freeShipCount++
-			}
-			if item.Seller.PowerSellerStatus != "" {
-				liderCount++
-			}
-			if item.Shipping.LogisticType == "fulfillment" {
-				fullCount++
-			}
-			solds = append(solds, item.SoldQuantity)
+			for _, item := range rawResp.Results {
+				totalPrice += item.Price
+				if item.Price < minPrice && item.Price > 0 {
+					minPrice = item.Price
+				}
+				if item.Price > maxPrice {
+					maxPrice = item.Price
+				}
+				if item.Shipping.FreeShipping {
+					freeShipCount++
+				}
+				if item.Seller.PowerSellerStatus != "" {
+					liderCount++
+				}
+				if item.Shipping.LogisticType == "fulfillment" {
+					fullCount++
+				}
+				solds = append(solds, item.SoldQuantity)
 
-			competitors = append(competitors, MLCompetitorItem{
-				ID:           item.ID,
-				Title:        item.Title,
-				Price:        item.Price,
-				SoldQuantity: item.SoldQuantity,
-				Permalink:    item.Permalink,
-				Thumbnail:    item.Thumbnail,
-				Condition:    item.Condition,
-				FreeShipping: item.Shipping.FreeShipping,
-				MercadoLider: item.Seller.PowerSellerStatus != "",
-				FullShipping: item.Shipping.LogisticType == "fulfillment",
-			})
+				competitors = append(competitors, MLCompetitorItem{
+					ID:           item.ID,
+					Title:        item.Title,
+					Price:        item.Price,
+					SoldQuantity: item.SoldQuantity,
+					Permalink:    item.Permalink,
+					Thumbnail:    item.Thumbnail,
+					Condition:    item.Condition,
+					FreeShipping: item.Shipping.FreeShipping,
+					MercadoLider: item.Seller.PowerSellerStatus != "",
+					FullShipping: item.Shipping.LogisticType == "fulfillment",
+				})
+			}
+
+			count := float64(len(rawResp.Results))
+			avgPrice := totalPrice / count
+			sort.Ints(solds)
+			medianSold := solds[len(solds)/2]
+
+			recPrice := math.Round(avgPrice * 0.95)
+			estCost := math.Round((recPrice*0.25)*100) / 100
+			estProfit := math.Round((recPrice-estCost-(recPrice*0.14))*100) / 100
+			profitMargin := 0.0
+			if recPrice > 0 {
+				profitMargin = math.Round((estProfit / recPrice) * 100)
+			}
+
+			return MLSearchInsight{
+				Query:               query,
+				TotalResults:        rawResp.Paging.Total,
+				MinPrice:            minPrice,
+				MaxPrice:            maxPrice,
+				AvgPrice:            math.Round(avgPrice*100) / 100,
+				MedianSold:          medianSold,
+				FreeShippingRatio:   math.Round((float64(freeShipCount)/count)*100) / 100,
+				MercadoLiderRatio:   math.Round((float64(liderCount)/count)*100) / 100,
+				FullRatio:           math.Round((float64(fullCount)/count)*100) / 100,
+				RecommendedPrice:    recPrice,
+				EstimatedPrintCost:  estCost,
+				EstimatedProfit:     estProfit,
+				ProfitMarginPercent: profitMargin,
+				TopSellers:          competitors,
+				Source:              "official_api",
+			}, nil
 		}
-
-		count := float64(len(rawResp.Results))
-		avgPrice := totalPrice / count
-		sort.Ints(solds)
-		medianSold := solds[len(solds)/2]
-
-		recPrice := math.Round(avgPrice * 0.95)
-		estCost := math.Round((recPrice*0.25)*100) / 100
-		estProfit := math.Round((recPrice-estCost-(recPrice*0.14))*100) / 100
-		profitMargin := 0.0
-		if recPrice > 0 {
-			profitMargin = math.Round((estProfit / recPrice) * 100)
-		}
-
-		return MLSearchInsight{
-			Query:               query,
-			TotalResults:        rawResp.Paging.Total,
-			MinPrice:            minPrice,
-			MaxPrice:            maxPrice,
-			AvgPrice:            math.Round(avgPrice*100) / 100,
-			MedianSold:          medianSold,
-			FreeShippingRatio:   math.Round((float64(freeShipCount)/count)*100) / 100,
-			MercadoLiderRatio:   math.Round((float64(liderCount)/count)*100) / 100,
-			FullRatio:           math.Round((float64(fullCount)/count)*100) / 100,
-			RecommendedPrice:    recPrice,
-			EstimatedPrintCost:  estCost,
-			EstimatedProfit:     estProfit,
-			ProfitMarginPercent: profitMargin,
-			TopSellers:          competitors,
-			Source:              "official_api",
-		}, nil
-	}
-
-	liveItems, total, liveErr := crawler.FetchLiveMercadoLivreSearch(ctx, query, token)
-	if liveErr == nil && len(liveItems) > 0 {
-		var totalPrice float64
-		minPrice := liveItems[0].Price
-		maxPrice := liveItems[0].Price
-		freeShipCount := 0
-		liderCount := 0
-		fullCount := 0
-		solds := make([]int, 0, len(liveItems))
-		competitors := make([]MLCompetitorItem, 0, len(liveItems))
-
-		for _, item := range liveItems {
-			totalPrice += item.Price
-			if item.Price < minPrice && item.Price > 0 {
-				minPrice = item.Price
-			}
-			if item.Price > maxPrice {
-				maxPrice = item.Price
-			}
-			if item.FreeShipping {
-				freeShipCount++
-			}
-			if item.MercadoLider {
-				liderCount++
-			}
-			if item.FullShipping {
-				fullCount++
-			}
-			solds = append(solds, item.SoldQuantity)
-
-			competitors = append(competitors, MLCompetitorItem{
-				ID:           item.ID,
-				Title:        item.Title,
-				Price:        item.Price,
-				SoldQuantity: item.SoldQuantity,
-				Permalink:    item.Permalink,
-				Thumbnail:    item.Thumbnail,
-				Condition:    item.Condition,
-				FreeShipping: item.FreeShipping,
-				MercadoLider: item.MercadoLider,
-				FullShipping: item.FullShipping,
-			})
-		}
-
-		count := float64(len(liveItems))
-		avgPrice := totalPrice / count
-		sort.Ints(solds)
-		medianSold := solds[len(solds)/2]
-
-		recPrice := math.Round(avgPrice * 0.95)
-		estCost := math.Round((recPrice*0.25)*100) / 100
-		estProfit := math.Round((recPrice-estCost-(recPrice*0.14))*100) / 100
-		profitMargin := 0.0
-		if recPrice > 0 {
-			profitMargin = math.Round((estProfit / recPrice) * 100)
-		}
-
-		return MLSearchInsight{
-			Query:               query,
-			TotalResults:        total,
-			MinPrice:            minPrice,
-			MaxPrice:            maxPrice,
-			AvgPrice:            math.Round(avgPrice*100) / 100,
-			MedianSold:          medianSold,
-			FreeShippingRatio:   math.Round((float64(freeShipCount)/count)*100) / 100,
-			MercadoLiderRatio:   math.Round((float64(liderCount)/count)*100) / 100,
-			FullRatio:           math.Round((float64(fullCount)/count)*100) / 100,
-			RecommendedPrice:    recPrice,
-			EstimatedPrintCost:  estCost,
-			EstimatedProfit:     estProfit,
-			ProfitMarginPercent: profitMargin,
-			TopSellers:          competitors,
-			Source:              "crawler_live",
-		}, nil
 	}
 
 	fallback := generateFallbackSearchInsight(query)
-	fallback.Source = "curated_fallback"
+	fallback.Source = "reference_estimate"
 	return fallback, nil
 }
 

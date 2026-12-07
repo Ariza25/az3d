@@ -48,6 +48,11 @@ export interface Parsed3MFResult {
   slicer_detected?: string;
   file_name: string;
   thumbnail_base64?: string;
+  is_estimated?: boolean;
+  estimation_source?: 'sliced_metadata' | 'sliced_gcode' | 'geometry_estimate' | 'partial_estimate' | string;
+  estimation_note?: string;
+  mesh_volume_cm3?: number;
+  surface_area_cm2?: number;
   settings?: SlicerConfigDetails;
   raw_settings_json?: string;
 }

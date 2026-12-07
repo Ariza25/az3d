@@ -4,10 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
 	"strings"
-
-	"az3d-backend/internal/marketplaces/crawler"
 )
 
 type ShopeeTrendKeyword struct {
@@ -17,6 +14,7 @@ type ShopeeTrendKeyword struct {
 	Status      string `json:"status"` // "hot", "rising", "viral"
 	SearchVol   int    `json:"search_vol"`
 	VolumeTrend []int  `json:"volume_trend"`
+	Source      string `json:"source,omitempty"`
 }
 
 type ShopeeCompetitorItem struct {
@@ -117,6 +115,7 @@ func (c *Connector) FetchTrends(ctx context.Context, category string) ([]ShopeeT
 			Status:      status,
 			SearchVol:   32000 - (idx * 2100),
 			VolumeTrend: generateTrendCurve(idx + 1),
+			Source:      "reference_catalog",
 		})
 	}
 
@@ -136,84 +135,10 @@ func (c *Connector) FetchTrends(ctx context.Context, category string) ([]ShopeeT
 	return filtered, nil
 }
 
-// FetchSearchInsights returns Shopee market benchmarks and fee calculations
+// FetchSearchInsights returns local Shopee market benchmarks and fee calculations (no scraping).
 func (c *Connector) FetchSearchInsights(ctx context.Context, query string) (ShopeeSearchInsight, error) {
 	if strings.TrimSpace(query) == "" {
 		query = "impressao 3d"
-	}
-
-	liveItems, total, err := crawler.FetchLiveShopeeSearch(ctx, query)
-	if err == nil && len(liveItems) > 0 {
-		var totalPrice float64
-		minPrice := liveItems[0].Price
-		maxPrice := liveItems[0].Price
-		freeShipCount := 0
-		officialCount := 0
-		solds := make([]int, 0, len(liveItems))
-		competitors := make([]ShopeeCompetitorItem, 0, len(liveItems))
-
-		for idx, item := range liveItems {
-			totalPrice += item.Price
-			if item.Price < minPrice && item.Price > 0 {
-				minPrice = item.Price
-			}
-			if item.Price > maxPrice {
-				maxPrice = item.Price
-			}
-			if item.FreeShipping {
-				freeShipCount++
-			}
-			if item.MercadoLider {
-				officialCount++
-			}
-			solds = append(solds, item.SoldQuantity)
-
-			competitors = append(competitors, ShopeeCompetitorItem{
-				ID:             item.ID,
-				Title:          item.Title,
-				Price:          item.Price,
-				SoldQuantity:   item.SoldQuantity,
-				ItemRating:     4.8 + float64(idx%3)*0.1,
-				HistoricalSold: item.SoldQuantity * 3,
-				ShopName:       fmt.Sprintf("Store_%d_3D", 100+idx),
-				IsOfficialShop: item.MercadoLider,
-				FreeShipping:   item.FreeShipping,
-				Thumbnail:      item.Thumbnail,
-				Permalink:      item.Permalink,
-			})
-		}
-
-		count := float64(len(liveItems))
-		avgPrice := totalPrice / count
-		sort.Ints(solds)
-		medianSold := solds[len(solds)/2]
-
-		recPrice := math.Round(avgPrice * 0.95)
-		shopeeFee := math.Round((recPrice*0.14+4.00)*100) / 100
-		estCost := math.Round((recPrice*0.22)*100) / 100
-		estProfit := math.Round((recPrice-estCost-shopeeFee)*100) / 100
-		profitMargin := 0.0
-		if recPrice > 0 {
-			profitMargin = math.Round((estProfit / recPrice) * 100)
-		}
-
-		return ShopeeSearchInsight{
-			Query:               query,
-			TotalResults:        total,
-			MinPrice:            minPrice,
-			MaxPrice:            maxPrice,
-			AvgPrice:            math.Round(avgPrice*100) / 100,
-			MedianSold:          medianSold,
-			FreeShippingRatio:   math.Round((float64(freeShipCount)/count)*100) / 100,
-			OfficialShopRatio:   math.Round((float64(officialCount)/count)*100) / 100,
-			RecommendedPrice:    recPrice,
-			EstimatedPrintCost:  estCost,
-			ShopeeCommission:    shopeeFee,
-			EstimatedProfit:     estProfit,
-			ProfitMarginPercent: profitMargin,
-			TopSellers:          competitors,
-			Source:              "shopee_live",
-		}, nil
 	}
 
 	recPrice := 59.90
@@ -271,7 +196,7 @@ func (c *Connector) FetchSearchInsights(ctx context.Context, query string) (Shop
 				Permalink:      fmt.Sprintf("https://shopee.com.br/search?keyword=%s", query),
 			},
 		},
-		Source: "shopee_fallback",
+		Source: "reference_estimate",
 	}, nil
 }
 

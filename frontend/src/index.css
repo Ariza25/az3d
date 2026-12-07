@@ -639,3 +639,15 @@ html.light select option,
   -webkit-line-clamp: 4;
 }
 
+/* Native modal dialog scroll containment (modern-web-guidance) */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(10, 11, 13, 0.65);
+  backdrop-filter: blur(4px);
+}
+

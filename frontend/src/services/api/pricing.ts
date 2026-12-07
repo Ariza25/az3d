@@ -13,6 +13,9 @@ import {
   PrinterPreset,
   PlatformFeePreset,
   Product,
+  MarketplaceListingPricingLookup,
+  MarketplaceListingPricingPayload,
+  MarketplaceListingPricingResponse,
 } from '../../types';
 import { API_BASE_URL, getAdminHeaders } from './client';
 
@@ -46,6 +49,39 @@ export const pricingApi = {
 
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Erro ao aplicar precificacao ao produto');
+    return data;
+  },
+
+  getMarketplaceListingPricing: async (
+    provider: 'mercadolivre' | 'shopee' | 'amazon',
+    externalItemId: string,
+    sellerSku?: string,
+    tenantId?: number
+  ): Promise<MarketplaceListingPricingLookup> => {
+    const params = new URLSearchParams({
+      provider,
+      external_item_id: externalItemId,
+    });
+    if (sellerSku) params.append('seller_sku', sellerSku);
+    const res = await fetch(`${API_BASE_URL}/admin/pricing/marketplace-listing?${params.toString()}`, {
+      headers: getAdminHeaders(tenantId),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Erro ao carregar custo do anúncio');
+    return data;
+  },
+
+  applyMarketplaceListingPricing: async (
+    payload: MarketplaceListingPricingPayload,
+    tenantId?: number
+  ): Promise<MarketplaceListingPricingResponse> => {
+    const res = await fetch(`${API_BASE_URL}/admin/pricing/marketplace-listing`, {
+      method: 'POST',
+      headers: getAdminHeaders(tenantId),
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Erro ao vincular custo .3mf ao anúncio');
     return data;
   },
 

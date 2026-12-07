@@ -10,6 +10,9 @@ import {
   HubPublishResult,
   HubStoreMetricsReport,
   HubValidationResult,
+  ShopeeAutoBoostConfig,
+  ShopeeAutoBoostResult,
+  ShopeeAutoBoostStatusResponse,
 } from '../../types';
 import {
   API_BASE_URL,
@@ -277,5 +280,40 @@ export const marketplaceHubApi = {
     );
     const fallbackName = marketplace === 'all' ? 'relatorio-consolidado.pdf' : `relatorio-${marketplace}.pdf`;
     return handlePdfResponse(res, fallbackName, inline);
+  },
+
+  // --- Shopee Official Auto-Boost (v2.product.boost_item / get_boosted_list) ---
+  getShopeeAutoBoostStatus: async (tenantId?: number): Promise<ShopeeAutoBoostStatusResponse> => {
+    const res = await fetch(`${HUB_BASE}/shopee/boost`, {
+      headers: getAdminHeaders(tenantId),
+    });
+    return readJsonResponse(res, 'Erro ao consultar status de Auto-Boost da Shopee');
+  },
+
+  updateShopeeAutoBoostConfig: async (
+    payload: {
+      enabled?: boolean;
+      mode?: 'top_sales' | 'manual';
+      max_items?: number;
+      pinned_item_ids?: number[];
+    },
+    tenantId?: number,
+  ): Promise<{ config: ShopeeAutoBoostConfig; message: string }> => {
+    const res = await fetch(`${HUB_BASE}/shopee/boost/config`, {
+      method: 'PATCH',
+      headers: getAdminHeaders(tenantId),
+      body: JSON.stringify(payload),
+    });
+    return readJsonResponse(res, 'Erro ao salvar configuração de Auto-Boost da Shopee');
+  },
+
+  runShopeeAutoBoostNow: async (
+    tenantId?: number,
+  ): Promise<{ config: ShopeeAutoBoostConfig; result: ShopeeAutoBoostResult }> => {
+    const res = await fetch(`${HUB_BASE}/shopee/boost/run`, {
+      method: 'POST',
+      headers: getAdminHeaders(tenantId),
+    });
+    return readJsonResponse(res, 'Erro ao impulsionar anúncios na Shopee');
   },
 };

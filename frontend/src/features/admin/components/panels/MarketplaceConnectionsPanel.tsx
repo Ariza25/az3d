@@ -4,6 +4,7 @@ import { ExternalMarketplaceOrder, MarketplaceAccount, MarketplaceProductMapping
 import { api } from '../../../../services/api';
 import { getAppPathname, withBasePath } from '../../../../shared/basePath';
 import { getMarketplaceVariantColor, getMarketplaceFamilyTitle } from '../../../../shared/storePresentation';
+import { ShopeeAutoBoostCard } from './ShopeeAutoBoostCard';
 
 type ConnectionProvider = 'mercadolivre' | 'shopee';
 
@@ -544,6 +545,14 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
           </button>
         </div>
       </section>
+
+      {provider === 'shopee' && (
+        <ShopeeAutoBoostCard
+          tenantId={tenantId}
+          isConnected={Boolean(account.is_connected && account.sync_status !== 'token_expired')}
+          onMessage={onMessage}
+        />
+      )}
 
       <div className="grid gap-4 lg:grid-cols-2">
         <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-950/60">

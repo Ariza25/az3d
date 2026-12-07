@@ -514,3 +514,64 @@ export interface HubStoreMetricsReport {
   market_intel?: HubMarketIntelligenceMetrics;
   warnings?: string[];
 }
+
+export interface ShopeeBoostedItem {
+  item_id: number;
+  title?: string;
+  cooldown_second: number;
+  sales?: number;
+  views?: number;
+}
+
+export interface ShopeeBoostFailure {
+  item_id: number;
+  title?: string;
+  failed_reason: string;
+  error_code?: string;
+}
+
+export interface ShopeeBoostCandidate {
+  item_id: number;
+  title: string;
+  sku?: string;
+  sales: number;
+  views: number;
+  likes: number;
+  stock: number;
+  boosted: boolean;
+  cooldown_second: number;
+}
+
+export interface ShopeeAutoBoostResult {
+  executed_at: string;
+  status: 'boosted' | 'partial' | 'cooldown' | 'no_eligible_items' | string;
+  message: string;
+  active_slots: number;
+  max_slots: number;
+  next_available_in_sec: number;
+  boosted_now?: ShopeeBoostedItem[];
+  currently_boosted?: ShopeeBoostedItem[];
+  failures?: ShopeeBoostFailure[];
+  candidates?: ShopeeBoostCandidate[];
+}
+
+export interface ShopeeAutoBoostConfig {
+  enabled: boolean;
+  mode: 'top_sales' | 'manual';
+  max_items: number;
+  pinned_item_ids: number[];
+  last_run_at?: string;
+  last_status: string;
+  last_message: string;
+  next_eligible_at?: string;
+  last_result?: ShopeeAutoBoostResult | null;
+}
+
+export interface ShopeeAutoBoostStatusResponse {
+  config: ShopeeAutoBoostConfig;
+  currently_boosted: ShopeeBoostedItem[] | null;
+  candidates: ShopeeBoostCandidate[] | null;
+  live_warning?: string;
+  cron_configured: boolean;
+  max_slots: number;
+}

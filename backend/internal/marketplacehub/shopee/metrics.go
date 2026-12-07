@@ -63,6 +63,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		shopInfo       ShopInfo
 		shopPerf       ShopPerformance
 		penaltyPts     int
+		penaltyErr     error
 		normalIDs      []int64
 		normalTotal    int
 		unlistTotal    int
@@ -105,7 +106,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	runAsync(func() {
 		pts, e := p.GetShopPenalty(ctx, accountKey)
 		if e != nil {
-			addWarn("Falha ao consultar pontos de penalidade (get_shop_penalty): " + e.Error())
+			penaltyErr = e
 			return
 		}
 		penaltyPts = pts
@@ -159,6 +160,9 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	if penaltyPts > shopPerf.PenaltyPoints {
 		shopPerf.PenaltyPoints = penaltyPts
 	}
+	if penaltyErr != nil && !shopPerf.Loaded {
+		addWarn("Falha ao consultar pontos de penalidade na Shopee (get_penalty_point_history): " + penaltyErr.Error())
+	}
 
 	// Fetch bulk item base info, extra info (views/likes/sales/ratings), and order details concurrently.
 	allItemIDs := mergeUniqueInt64(maxItems, bannedIDs, normalIDs)
@@ -203,11 +207,14 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	}()
 	wg2.Wait()
 
+	// Hydrate variation-based listings (has_model=true) with real summed stock & price via get_model_list.
+	p.HydrateItemsWithModelInfo(ctx, accountKey, baseItems)
+
 	// Enrich up to 60 paid orders concurrently (max 5 workers) with real Shopee Escrow fees & net payout.
 	enrichShopeeOrdersEscrow(ctx, p, accountKey, orderDetails)
 
-	// Aggregate orders & daily order series.
-	salesMetrics, itemSalesMap, dailyOrders := buildShopeeSales(orderDetails, orderSummaries, from, now)
+	// Aggregate orders & daily order series (separating seller-fault vs buyer/unpaid cancellations).
+	salesMetrics, itemSalesMap, dailyOrders, cancelStats := buildShopeeSales(orderDetails, orderSummaries, from, now)
 
 	// Build listing metrics.
 	bannedSet := make(map[int64]bool, len(bannedIDs))
@@ -249,7 +256,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		}
 	}
 
-	report.Seller = buildShopeeSellerProfile(st.SellerID, st.SellerName, shopInfo, shopPerf, salesMetrics)
+	report.Seller = buildShopeeSellerProfile(st.SellerID, st.SellerName, shopInfo, shopPerf, salesMetrics, cancelStats)
 	report.Traffic = domain.TrafficMetrics{
 		TotalVisits:    totalViews,
 		AvgDailyVisits: round2(float64(totalViews) / float64(max(days, 1))),
@@ -282,14 +289,65 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	return report, nil
 }
 
-func buildShopeeSellerProfile(shopID, fallbackName string, info ShopInfo, perf ShopPerformance, sales domain.SalesMetrics) domain.SellerProfileMetrics {
+type shopeeCancelStats struct {
+	TotalCanceled       int
+	SellerFaultCanceled int
+	BuyerOrUnpaidCancel int
+}
+
+// isShopeeSellerFaultCancel returns true only when a Shopee cancellation is attributable
+// to the seller (e.g., seller canceled, out of stock, or system auto-canceled due to missed shipment).
+// Buyer cancellations, remorse, and expired/unpaid Pix or boleto orders return false so they
+// never inflate NFR / account-health risk alerts.
+func isShopeeSellerFaultCancel(o OrderDetail) bool {
+	st := strings.ToUpper(strings.TrimSpace(o.OrderStatus))
+	if st == "UNPAID" {
+		return false
+	}
+	by := strings.ToLower(strings.TrimSpace(o.CancelBy))
+	reason := strings.ToLower(strings.TrimSpace(o.CancelReason))
+
+	switch by {
+	case "seller":
+		return true
+	case "buyer", "customer":
+		return false
+	case "system":
+		for _, nonFault := range []string{"unpaid", "payment", "pix", "boleto", "not paid", "buyer", "expired", "fraud"} {
+			if strings.Contains(reason, nonFault) {
+				return false
+			}
+		}
+		for _, fault := range []string{"ship", "arrange", "pickup", "out of stock", "out_of_stock", "seller", "fulfill", "not delivered", "logistics"} {
+			if strings.Contains(reason, fault) {
+				return true
+			}
+		}
+		return false
+	default:
+		for _, fault := range []string{"out of stock", "out_of_stock", "seller", "failed to ship", "not shipped"} {
+			if strings.Contains(reason, fault) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func buildShopeeSellerProfile(shopID, fallbackName string, info ShopInfo, perf ShopPerformance, sales domain.SalesMetrics, cancels shopeeCancelStats) domain.SellerProfileMetrics {
 	levelID, levelLabel := mapShopeePerformanceLevel(perf.OverallRating, perf.OverallRatingText, perf.PenaltyPoints)
 	nfr := perf.NonFulfillRate
 	canc := perf.CancellationRate
-	if canc == 0 && sales.PeriodOrders > 0 && sales.CanceledOrders > 0 {
-		canc = float64(sales.CanceledOrders) / float64(sales.PeriodOrders)
+
+	// Only estimate cancellation / NFR from order history when get_shop_performance did NOT return
+	// official metrics — and even then, count ONLY seller-fault cancellations (never buyer remorse or unpaid Pix).
+	if !perf.Loaded && !perf.HasCancellationRate && cancels.SellerFaultCanceled > 0 {
+		denom := sales.PaidOrders + cancels.SellerFaultCanceled
+		if denom > 0 {
+			canc = float64(cancels.SellerFaultCanceled) / float64(denom)
+		}
 	}
-	if nfr == 0 && canc > 0 {
+	if !perf.Loaded && !perf.HasNonFulfillRate && nfr == 0 && canc > 0 {
 		nfr = canc
 	}
 
@@ -308,10 +366,10 @@ func buildShopeeSellerProfile(shopID, fallbackName string, info ShopInfo, perf S
 		SalesPeriod:         "período",
 		SalesCompleted:      sales.PaidOrders,
 		ClaimsRate:          nfr,
-		ClaimsCount:         sales.CanceledOrders,
+		ClaimsCount:         cancels.SellerFaultCanceled,
 		DelayedHandlingRate: perf.LateShipmentRate,
 		CancellationsRate:   canc,
-		CancellationsCount:  sales.CanceledOrders,
+		CancellationsCount:  cancels.SellerFaultCanceled,
 		PenaltyPoints:       perf.PenaltyPoints,
 		ChatResponseRatePct: round2(perf.ChatResponseRate),
 		ShopRating:          round2(perf.ShopRating),
@@ -386,12 +444,13 @@ func enrichShopeeOrdersEscrow(ctx context.Context, p *Provider, accountKey strin
 	wg.Wait()
 }
 
-func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to time.Time) (domain.SalesMetrics, map[int64]*shopeeItemSales, []domain.DailyVisitsPoint) {
+func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to time.Time) (domain.SalesMetrics, map[int64]*shopeeItemSales, []domain.DailyVisitsPoint, shopeeCancelStats) {
 	out := domain.SalesMetrics{
 		PeriodOrders: max(len(summaries), len(details)),
 		CurrencyID:   "BRL",
 		DataSource:   "live_api",
 	}
+	var cancels shopeeCancelStats
 	perItem := make(map[int64]*shopeeItemSales)
 	byDay := make(map[string]int)
 
@@ -407,6 +466,12 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 		st := strings.ToUpper(strings.TrimSpace(o.OrderStatus))
 		if st == "CANCELLED" || st == "IN_CANCEL" || st == "UNPAID" {
 			out.CanceledOrders++
+			cancels.TotalCanceled++
+			if isShopeeSellerFaultCancel(o) {
+				cancels.SellerFaultCanceled++
+			} else {
+				cancels.BuyerOrUnpaidCancel++
+			}
 			continue
 		}
 		out.PaidOrders++
@@ -512,7 +577,7 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 	}
 	sort.Slice(series, func(i, j int) bool { return series[i].Date < series[j].Date })
 
-	return out, perItem, series
+	return out, perItem, series, cancels
 }
 
 func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, salesByID map[int64]*shopeeItemSales, bannedSet map[int64]bool, shopID string) domain.ListingMetric {
@@ -531,8 +596,11 @@ func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, s
 		catIDStr = strconv.FormatInt(cid, 10)
 	}
 
-	price := extractShopeePrice(raw)
+	price, origPrice := extractShopeePricePair(raw)
 	stock := extractShopeeStock(raw)
+	hasModel := boolOrDefault(raw["has_model"], false)
+	modelsHydrated := boolOrDefault(raw["_models_hydrated"], false)
+	stockUnknown := hasModel && !modelsHydrated && stock == 0
 	picCount := 0
 	if imgObj, ok := raw["image"].(map[string]any); ok {
 		if arr, ok := imgObj["image_id_list"].([]any); ok {
@@ -584,11 +652,16 @@ func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, s
 		ListingTypeID:     "shopee_v2",
 		FreeShipping:      freeShip,
 		Price:             round2(price),
+		RegularPrice:      round2(origPrice),
 		CurrencyID:        "BRL",
 		AvailableQuantity: stock,
 		PictureCount:      picCount,
 		HasGTIN:           gtin != "" && gtin != "00",
 		HealthGauge:       "healthy",
+	}
+	if origPrice > price && price > 0 {
+		lm.PromoPrice = round2(price)
+		lm.PromoDiscountPct = round2((origPrice - price) * 100.0 / origPrice)
 	}
 
 	if ex, ok := extraByID[itemID]; ok {
@@ -625,16 +698,16 @@ func parseShopeeListing(raw map[string]any, extraByID map[int64]ItemExtraInfo, s
 	}
 
 	// Compute deterministic Shopee Listing Quality Score (0-100) + pending actions.
-	score, level, actions := computeShopeeListingQuality(lm, len(desc), hasLogistics)
+	score, level, actions := computeShopeeListingQuality(lm, len(desc), hasLogistics, stockUnknown)
 	lm.QualityScore = &score
 	lm.QualityLevel = level
 	lm.PendingActions = actions
-	lm.AttentionReasons = evaluateShopeeAttention(lm, len(desc))
+	lm.AttentionReasons = evaluateShopeeAttention(lm, len(desc), stockUnknown)
 
 	return lm
 }
 
-func computeShopeeListingQuality(it domain.ListingMetric, descLen int, hasLogistics bool) (float64, string, []string) {
+func computeShopeeListingQuality(it domain.ListingMetric, descLen int, hasLogistics bool, stockUnknown bool) (float64, string, []string) {
 	score := 0.0
 	var pending []string
 
@@ -691,7 +764,9 @@ func computeShopeeListingQuality(it domain.ListingMetric, descLen int, hasLogist
 	}
 
 	// 5. Stock & Logistics readiness (15 pts)
-	if it.AvailableQuantity > 3 {
+	if stockUnknown {
+		score += 10 // Don't penalize variation items if get_model_list transiently failed
+	} else if it.AvailableQuantity > 3 {
 		score += 10
 	} else if it.AvailableQuantity > 0 {
 		score += 5
@@ -715,7 +790,7 @@ func computeShopeeListingQuality(it domain.ListingMetric, descLen int, hasLogist
 	return score, level, pending
 }
 
-func evaluateShopeeAttention(it domain.ListingMetric, descLen int) []string {
+func evaluateShopeeAttention(it domain.ListingMetric, descLen int, stockUnknown bool) []string {
 	var reasons []string
 	if it.HealthGauge == "unhealthy" {
 		reasons = append(reasons, "Anúncio banido/suspenso (risco de penalidade)")
@@ -737,7 +812,9 @@ func evaluateShopeeAttention(it domain.ListingMetric, descLen int) []string {
 	if descLen < 80 {
 		reasons = append(reasons, "Descrição muito curta")
 	}
-	if it.Status == "active" && it.AvailableQuantity <= 3 {
+	if it.Status == "active" && !stockUnknown && it.AvailableQuantity == 0 {
+		reasons = append(reasons, "Estoque zerado em anúncio ativo")
+	} else if it.Status == "active" && !stockUnknown && it.AvailableQuantity <= 3 {
 		reasons = append(reasons, fmt.Sprintf("Estoque crítico (%d un.)", it.AvailableQuantity))
 	}
 	return reasons
@@ -910,15 +987,16 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 		if rate >= 0.10 {
 			prio = "critica"
 		}
+		evidence := fmt.Sprintf("NFR/Cancelamentos operacionais em %.2f%% (%d atribuível(is) ao vendedor de %d pedidos no período — meta Indicado: < 5,0%%; cancelamentos por desistência/Pix expirado são desconsiderados).",
+			rate*100, r.Seller.CancellationsCount, r.Sales.PeriodOrders)
 		recs = append(recs, domain.ImprovementRecommendation{
 			Priority: prio,
 			Category: "Cumprimento de Pedidos",
 			Title:    "Reduzir Taxa de Não Cumprimento (NFR) e cancelamentos abaixo de 5%",
-			Evidence: fmt.Sprintf("NFR/Cancelamentos em %.2f%% (%d cancelados de %d pedidos no período — meta Indicado: < 5,0%%).",
-				rate*100, r.Sales.CanceledOrders, r.Sales.PeriodOrders),
-			Impact: "Reduz penalidades por falta de estoque/devoluções e preserva a margem líquida.",
+			Evidence: evidence,
+			Impact:   "Reduz penalidades por falta de estoque/devoluções e preserva a margem líquida.",
 			ActionSteps: []string{
-				"Auditar motivos de cancelamento (falta de estoque vs comprador) e criar estoque de segurança para SKUs multicanal.",
+				"Auditar motivos de cancelamento por responsabilidade da loja (falta de estoque ou atraso na postagem) e criar estoque de segurança para SKUs multicanal.",
 				"Reforçar conferência de variação (cor/voltagem/tamanho) e embalagem antes da postagem.",
 			},
 		})
@@ -1076,41 +1154,80 @@ func BuildRecommendations(r domain.StoreMetricsReport) []domain.ImprovementRecom
 	return recs
 }
 
-func extractShopeePrice(raw map[string]any) float64 {
+func extractShopeePricePair(raw map[string]any) (currentPrice float64, originalPrice float64) {
 	if arr, ok := raw["price_info"].([]any); ok && len(arr) > 0 {
 		if m, ok := arr[0].(map[string]any); ok {
-			if v := floatVal(m["current_price"]); v > 0 {
-				return v
+			cur := floatVal(m["current_price"])
+			if cur <= 0 {
+				cur = floatVal(m["inflated_price_of_current_price"])
 			}
-			if v := floatVal(m["original_price"]); v > 0 {
-				return v
+			orig := floatVal(m["original_price"])
+			if orig <= 0 {
+				orig = floatVal(m["inflated_price_of_original_price"])
+			}
+			if cur <= 0 {
+				cur = orig
+			}
+			if orig <= 0 {
+				orig = cur
+			}
+			if cur > 0 {
+				return cur, orig
 			}
 		}
 	}
-	return floatVal(raw["price"])
+	p := floatVal(raw["price"])
+	return p, p
+}
+
+func extractShopeePrice(raw map[string]any) float64 {
+	cur, _ := extractShopeePricePair(raw)
+	return cur
 }
 
 func extractShopeeStock(raw map[string]any) int {
 	if s2, ok := raw["stock_info_v2"].(map[string]any); ok {
+		summaryTotal := 0
 		if sum, ok := s2["summary_info"].(map[string]any); ok {
-			if v, ok := asInt(sum["total_available_stock"]); ok {
-				return v
+			if v, ok := asInt(sum["total_available_stock"]); ok && v > 0 {
+				summaryTotal = v
 			}
 		}
+		warehouseTotal := 0
 		if ss, ok := s2["seller_stock"].([]any); ok {
-			total := 0
 			for _, entry := range ss {
 				if m, ok := entry.(map[string]any); ok {
-					total += intVal(m["stock"])
+					warehouseTotal += intVal(m["stock"])
 				}
 			}
-			return total
 		}
+		if sh, ok := s2["shopee_stock"].([]any); ok {
+			for _, entry := range sh {
+				if m, ok := entry.(map[string]any); ok {
+					warehouseTotal += intVal(m["stock"])
+				}
+			}
+		}
+		if warehouseTotal > summaryTotal {
+			return warehouseTotal
+		}
+		if summaryTotal > 0 {
+			return summaryTotal
+		}
+		return warehouseTotal
 	}
 	if s1, ok := raw["stock_info"].([]any); ok && len(s1) > 0 {
-		if m, ok := s1[0].(map[string]any); ok {
-			return intVal(m["current_stock"])
+		total := 0
+		for _, entry := range s1 {
+			if m, ok := entry.(map[string]any); ok {
+				if v := intVal(m["current_stock"]); v > 0 {
+					total += v
+				} else if v := intVal(m["normal_stock"]); v > 0 {
+					total += v
+				}
+			}
 		}
+		return total
 	}
 	return 0
 }

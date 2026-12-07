@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"az3d-backend/internal/marketplacehub/domain"
@@ -25,16 +26,19 @@ type ShopInfo struct {
 
 // ShopPerformance represents parsed operational indicators from GET /api/v2/account_health/get_shop_performance.
 type ShopPerformance struct {
-	OverallRating     int     `json:"overall_rating"` // 1=Poor, 2=Improvement Needed, 3=Good, 4=Excellent
-	OverallRatingText string  `json:"overall_rating_text"`
-	LateShipmentRate  float64 `json:"late_shipment_rate"`   // 0..1 fraction (e.g. 0.05 = 5%)
-	NonFulfillRate    float64 `json:"non_fulfillment_rate"` // 0..1 fraction
-	CancellationRate  float64 `json:"cancellation_rate"`    // 0..1 fraction
-	ReturnRefundRate  float64 `json:"return_refund_rate"`   // 0..1 fraction
-	ChatResponseRate  float64 `json:"chat_response_rate"`   // 0..100 percentage
-	ChatResponseMins  float64 `json:"chat_response_mins"`
-	ShopRating        float64 `json:"shop_rating"` // 0..5.0
-	PenaltyPoints     int     `json:"penalty_points"`
+	Loaded              bool    `json:"-"`
+	HasNonFulfillRate   bool    `json:"-"`
+	HasCancellationRate bool    `json:"-"`
+	OverallRating       int     `json:"overall_rating"` // 1=Poor, 2=Improvement Needed, 3=Good, 4=Excellent
+	OverallRatingText   string  `json:"overall_rating_text"`
+	LateShipmentRate    float64 `json:"late_shipment_rate"`   // 0..1 fraction (e.g. 0.05 = 5%)
+	NonFulfillRate      float64 `json:"non_fulfillment_rate"` // 0..1 fraction
+	CancellationRate    float64 `json:"cancellation_rate"`    // 0..1 fraction
+	ReturnRefundRate    float64 `json:"return_refund_rate"`   // 0..1 fraction
+	ChatResponseRate    float64 `json:"chat_response_rate"`   // 0..100 percentage
+	ChatResponseMins    float64 `json:"chat_response_mins"`
+	ShopRating          float64 `json:"shop_rating"` // 0..5.0
+	PenaltyPoints       int     `json:"penalty_points"`
 }
 
 // ItemExtraInfo represents one item from GET /api/v2/product/get_item_extra_info.
@@ -127,6 +131,7 @@ func (p *Provider) GetShopPerformance(ctx context.Context, accountKey string) (S
 	if respObj == nil {
 		return out, nil
 	}
+	out.Loaded = true
 
 	if overall, ok := respObj["overall_performance"].(map[string]any); ok {
 		out.OverallRating = intVal(overall["rating"])
@@ -161,10 +166,12 @@ func (p *Provider) GetShopPerformance(ctx context.Context, accountKey string) (S
 					out.LateShipmentRate = frac
 				}
 			case strings.Contains(name, "non_fulfillment"):
+				out.HasNonFulfillRate = true
 				if frac > out.NonFulfillRate {
 					out.NonFulfillRate = frac
 				}
 			case strings.Contains(name, "cancellation"):
+				out.HasCancellationRate = true
 				if frac > out.CancellationRate {
 					out.CancellationRate = frac
 				}
@@ -194,29 +201,66 @@ func (p *Provider) GetShopPerformance(ctx context.Context, accountKey string) (S
 	return out, nil
 }
 
-// GetShopPenalty calls GET /api/v2/account_health/get_shop_penalty to fetch total active penalty points.
+// GetShopPenalty fetches active penalty points using the current Shopee Open Platform v2 endpoint
+// GET /api/v2/account_health/get_penalty_point_history (replacing the sunsetted shop_penalty endpoint).
 func (p *Provider) GetShopPenalty(ctx context.Context, accountKey string) (int, error) {
-	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/account_health/get_shop_penalty", nil, nil)
+	q := url.Values{}
+	q.Set("page_no", "1")
+	q.Set("page_size", "50")
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/account_health/get_penalty_point_history", q, nil)
+	if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 && res.ShopeeErr == "" {
+		root, _ := res.JSON.(map[string]any)
+		respObj, _ := root["response"].(map[string]any)
+		if respObj == nil {
+			return 0, nil
+		}
+		if list, ok := respObj["penalty_point_list"].([]any); ok {
+			total := 0
+			for _, raw := range list {
+				item, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				// Ignore removed/reverted penalty entries when status is explicitly inactive/removed (e.g. 2/3 or "removed").
+				stStr := strings.ToLower(strings.TrimSpace(asString(item["status"])))
+				if stStr == "removed" || stStr == "revoked" || stStr == "cancelled" {
+					continue
+				}
+				if pts := intVal(item["penalty_points"]); pts > 0 {
+					total += pts
+				}
+			}
+			return total, nil
+		}
+		if pts, ok := respObj["penalty_points"].(map[string]any); ok {
+			return intVal(pts["overall_penalty_points"]), nil
+		}
+		return intVal(respObj["overall_penalty_points"]), nil
+	}
+
+	// Fallback to legacy endpoint if partner app still uses v2.account_health.shop_penalty
+	legacyRes, legacyErr := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/account_health/shop_penalty", nil, nil)
+	if legacyErr == nil && legacyRes != nil && legacyRes.StatusCode >= 200 && legacyRes.StatusCode < 300 && legacyRes.ShopeeErr == "" {
+		root, _ := legacyRes.JSON.(map[string]any)
+		respObj, _ := root["response"].(map[string]any)
+		if respObj == nil {
+			return 0, nil
+		}
+		if pts, ok := respObj["penalty_points"].(map[string]any); ok {
+			return intVal(pts["overall_penalty_points"]), nil
+		}
+		return intVal(respObj["overall_penalty_points"]), nil
+	}
+
 	if err != nil {
 		return 0, err
 	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
-		return 0, domain.NewUpstreamError(
-			domain.MarketplaceShopee,
-			res.StatusCode,
-			fmt.Sprintf("Falha ao consultar pontos de penalidade na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
-			res.JSON,
-		)
-	}
-	root, _ := res.JSON.(map[string]any)
-	respObj, _ := root["response"].(map[string]any)
-	if respObj == nil {
-		return 0, nil
-	}
-	if pts, ok := respObj["penalty_points"].(map[string]any); ok {
-		return intVal(pts["overall_penalty_points"]), nil
-	}
-	return intVal(respObj["overall_penalty_points"]), nil
+	return 0, domain.NewUpstreamError(
+		domain.MarketplaceShopee,
+		res.StatusCode,
+		fmt.Sprintf("Falha ao consultar histórico de penalidades na Shopee (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+		res.JSON,
+	)
 }
 
 // GetItemList calls GET /api/v2/product/get_item_list with pagination up to maxIDs.
@@ -335,6 +379,171 @@ func (p *Provider) GetItemsBaseInfoBulk(ctx context.Context, accountKey string, 
 		}
 	}
 	return out, nil
+}
+
+// ItemModelSummary aggregates stock and pricing across all active variations (models)
+// returned by GET /api/v2/product/get_model_list for items with has_model=true.
+type ItemModelSummary struct {
+	ItemID        int64
+	TotalStock    int
+	CurrentPrice  float64
+	OriginalPrice float64
+	ModelCount    int
+	FirstSKU      string
+}
+
+// GetItemModelSummary calls GET /api/v2/product/get_model_list?item_id=<id> and aggregates
+// available stock and representative selling price across all active variations.
+func (p *Provider) GetItemModelSummary(ctx context.Context, accountKey string, itemID int64) (ItemModelSummary, error) {
+	out := ItemModelSummary{ItemID: itemID}
+	if itemID <= 0 {
+		return out, nil
+	}
+	q := url.Values{}
+	q.Set("item_id", strconv.FormatInt(itemID, 10))
+	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/product/get_model_list", q, nil)
+	if err != nil {
+		return out, err
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
+		return out, domain.NewUpstreamError(
+			domain.MarketplaceShopee,
+			res.StatusCode,
+			fmt.Sprintf("Falha ao consultar variações do anúncio %d na Shopee (%s: %s).", itemID, res.ShopeeErr, res.ShopeeMsg),
+			res.JSON,
+		)
+	}
+
+	root, _ := res.JSON.(map[string]any)
+	respObj, _ := root["response"].(map[string]any)
+	if respObj == nil {
+		return out, nil
+	}
+	models, _ := respObj["model"].([]any)
+	out.ModelCount = len(models)
+
+	var bestInStockPrice, bestInStockOrig float64
+	var bestAnyPrice, bestAnyOrig float64
+
+	for _, entry := range models {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		st := strings.ToUpper(strings.TrimSpace(asString(m["status"])))
+		if st == "MODEL_DELETED" || st == "DELETED" {
+			continue
+		}
+		if out.FirstSKU == "" {
+			if sku := strings.TrimSpace(asString(m["model_sku"])); sku != "" {
+				out.FirstSKU = sku
+			}
+		}
+
+		varStock := extractShopeeStock(m)
+		if st != "MODEL_UNAVAILABLE" && varStock > 0 {
+			out.TotalStock += varStock
+		}
+
+		curPrice, origPrice := extractShopeePricePair(m)
+		if curPrice > 0 {
+			if bestAnyPrice == 0 || curPrice < bestAnyPrice {
+				bestAnyPrice = curPrice
+				bestAnyOrig = origPrice
+			}
+			if varStock > 0 && (bestInStockPrice == 0 || curPrice < bestInStockPrice) {
+				bestInStockPrice = curPrice
+				bestInStockOrig = origPrice
+			}
+		}
+	}
+
+	if bestInStockPrice > 0 {
+		out.CurrentPrice = bestInStockPrice
+		out.OriginalPrice = bestInStockOrig
+	} else {
+		out.CurrentPrice = bestAnyPrice
+		out.OriginalPrice = bestAnyOrig
+	}
+	return out, nil
+}
+
+// HydrateItemsWithModelInfo concurrently fetches GET /api/v2/product/get_model_list for every
+// item in baseItems that uses variations (has_model=true) or is missing parent-level price/stock,
+// populating aggregated price_info and stock_info_v2 directly onto each item map.
+func (p *Provider) HydrateItemsWithModelInfo(ctx context.Context, accountKey string, baseItems []map[string]any) int {
+	if len(baseItems) == 0 {
+		return 0
+	}
+	const maxWorkers = 8
+	sem := make(chan struct{}, maxWorkers)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	hydrated := 0
+
+	for i := range baseItems {
+		raw := baseItems[i]
+		itemID, ok := asInt64(raw["item_id"])
+		if !ok || itemID <= 0 {
+			continue
+		}
+		hasModel := boolOrDefault(raw["has_model"], false)
+		curPrice := extractShopeePrice(raw)
+		curStock := extractShopeeStock(raw)
+		_, hasStockV2 := raw["stock_info_v2"]
+		_, hasPriceInfo := raw["price_info"]
+
+		// Shopee omits parent price_info and stock_info_v2 whenever has_model=true (variations).
+		needsModelList := hasModel || (!hasStockV2 && !hasPriceInfo && curPrice <= 0 && curStock == 0)
+		if !needsModelList {
+			continue
+		}
+
+		idx := i
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			summary, err := p.GetItemModelSummary(ctx, accountKey, itemID)
+			if err != nil || summary.ModelCount == 0 {
+				return
+			}
+
+			mu.Lock()
+			target := baseItems[idx]
+			target["_models_hydrated"] = true
+			target["_model_count"] = summary.ModelCount
+			if summary.TotalStock > 0 || !hasStockV2 {
+				target["stock_info_v2"] = map[string]any{
+					"summary_info": map[string]any{
+						"total_available_stock": summary.TotalStock,
+					},
+				}
+			}
+			if summary.CurrentPrice > 0 {
+				orig := summary.OriginalPrice
+				if orig <= 0 {
+					orig = summary.CurrentPrice
+				}
+				target["price_info"] = []any{
+					map[string]any{
+						"current_price":  summary.CurrentPrice,
+						"original_price": orig,
+					},
+				}
+			}
+			if strings.TrimSpace(asString(target["item_sku"])) == "" && summary.FirstSKU != "" {
+				target["item_sku"] = summary.FirstSKU
+			}
+			hydrated++
+			mu.Unlock()
+		}()
+	}
+
+	wg.Wait()
+	return hydrated
 }
 
 // GetItemsExtraInfoBulk calls GET /api/v2/product/get_item_extra_info in batches of 50 item IDs
@@ -555,7 +764,7 @@ func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN
 }
 
 func extractShopeeMetricValue(m map[string]any) (float64, bool) {
-	for _, key := range []string{"current_period", "current_val", "value"} {
+	for _, key := range []string{"current_period", "my_shop_performance", "current_val", "value"} {
 		if raw, exists := m[key]; exists && raw != nil {
 			if f, ok := asFloat(raw); ok {
 				return f, true
@@ -564,6 +773,21 @@ func extractShopeeMetricValue(m map[string]any) (float64, bool) {
 				s = strings.TrimSuffix(strings.TrimSpace(s), "%")
 				if f, err := strconv.ParseFloat(s, 64); err == nil {
 					return f, true
+				}
+			}
+			if nested, ok := raw.(map[string]any); ok {
+				for _, nk := range []string{"value", "current_val", "rate"} {
+					if nv, ok := nested[nk]; ok && nv != nil {
+						if f, ok := asFloat(nv); ok {
+							return f, true
+						}
+						if s, ok := nv.(string); ok {
+							s = strings.TrimSuffix(strings.TrimSpace(s), "%")
+							if f, err := strconv.ParseFloat(s, 64); err == nil {
+								return f, true
+							}
+						}
+					}
 				}
 			}
 		}

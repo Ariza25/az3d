@@ -46,10 +46,10 @@ export const MarketplaceTrendsTab: React.FC<MarketplaceTrendsTabProps> = ({
               onClick={onRefreshTrends}
               disabled={isRefreshing}
               className="flex items-center gap-1.5 rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-1.5 text-xs font-bold text-amber-700 hover:bg-amber-500/20 transition-all dark:text-amber-400"
-              title="Dispara o crawler em segundo plano para raspar novas buscas populares em tempo real"
+              title="Atualizar tendências via API oficial do marketplace"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-              <span>Atualizar Tendências ao Vivo (Worker)</span>
+              <span>Atualizar Tendências (API Oficial)</span>
             </button>
           )}
         </div>
@@ -97,13 +97,11 @@ export const MarketplaceTrendsTab: React.FC<MarketplaceTrendsTabProps> = ({
                 ) : <span />}
                 {item.source && (
                   <span className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
-                    item.source === 'shopee_live'
-                      ? 'bg-amber-500/10 text-amber-600 dark:text-amber-400'
-                      : item.source === 'crawler_live'
-                      ? 'bg-blue-500/10 text-blue-600 dark:text-blue-400'
+                    item.source === 'official_api'
+                      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-400'
                       : 'bg-slate-500/10 text-slate-600 dark:text-slate-400'
                   }`}>
-                    {item.source === 'shopee_live' ? 'Shopee Live' : item.source === 'crawler_live' ? 'ML Scraper' : 'Oficial'}
+                    {item.source === 'official_api' ? 'API Oficial' : 'Referência'}
                   </span>
                 )}
               </div>

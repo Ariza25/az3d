@@ -678,3 +678,95 @@ export function consolidateStoreReports(
 
   return { report, channels };
 }
+
+/**
+ * Reapplies a freshly saved unit production cost onto an in-memory single-channel
+ * StoreMetricsReport so macro KPIs, per-listing net profit, and PDF exports reflect
+ * the change immediately without re-querying the marketplace APIs.
+ */
+export function applyListingUnitCostToReport(
+  source: HubStoreMetricsReport,
+  itemId: string,
+  unitCost: number,
+): HubStoreMetricsReport {
+  const cleanUnit = round2(Math.max(0, unitCost));
+  let totalProductCost = 0;
+  let costedUnits = 0;
+  let costedListings = 0;
+
+  const updatedById = new Map<string, HubListingMetric>();
+  const nextItems = (source.items || []).map((it) => {
+    const mpCosts =
+      it.period_marketplace_costs ??
+      round2((it.period_sale_fees || 0) + (it.period_shipping_cost || 0) + (it.period_discounts || 0));
+    const netRev = it.period_net_revenue ?? round2((it.period_revenue || 0) - mpCosts);
+
+    let nextUnitCost = it.unit_cost || 0;
+    let nextHasCost = Boolean(it.has_product_cost);
+    if (it.id === itemId && cleanUnit > 0) {
+      nextUnitCost = cleanUnit;
+      nextHasCost = true;
+    }
+
+    const periodProdCost = nextHasCost && (it.period_units || 0) > 0 ? round2(nextUnitCost * it.period_units) : 0;
+    const periodNetProfit = round2(netRev - periodProdCost);
+    const profitMarginPct = (it.period_revenue || 0) > 0 ? round2((periodNetProfit * 100) / it.period_revenue) : 0;
+
+    if (nextHasCost) {
+      costedListings++;
+      if ((it.period_units || 0) > 0) {
+        costedUnits += it.period_units;
+        totalProductCost += periodProdCost;
+      }
+    }
+
+    const updated: HubListingMetric = {
+      ...it,
+      unit_cost: nextUnitCost,
+      has_product_cost: nextHasCost,
+      period_marketplace_costs: mpCosts,
+      period_net_revenue: netRev,
+      period_product_cost: periodProdCost,
+      period_net_profit: periodNetProfit,
+      profit_margin_pct: profitMarginPct,
+    };
+    updatedById.set(updated.id, updated);
+    return updated;
+  });
+
+  const nextTop = (source.top_performers || []).map((it) => updatedById.get(it.id) || it);
+  const nextAttn = (source.needs_attention || []).map((it) => updatedById.get(it.id) || it);
+
+  const s = source.sales;
+  const gross = s.gross_revenue || 0;
+  const mpCosts =
+    s.total_marketplace_costs ?? round2((s.total_sale_fees || 0) + (s.total_shipping_cost || 0) + (s.total_discounts || 0));
+  const netRev = s.net_revenue ?? round2(gross - mpCosts);
+  const prodCost = round2(totalProductCost);
+  const adsCost = s.total_ads_cost || 0;
+  const fixedPeriod = s.fixed_costs_period || 0;
+  const contributionProfit = round2(netRev - prodCost);
+  const netProfit = round2(netRev - prodCost - adsCost - fixedPeriod);
+  const netMarginPct = gross > 0 ? round2((netProfit * 100) / gross) : 0;
+  const costCoveragePct = (s.units_sold || 0) > 0 ? round2((costedUnits * 100) / s.units_sold) : 0;
+
+  return {
+    ...source,
+    items: nextItems,
+    top_performers: nextTop,
+    needs_attention: nextAttn,
+    catalog: {
+      ...source.catalog,
+      costed_listings_count: costedListings,
+    },
+    sales: {
+      ...s,
+      total_product_cost: prodCost,
+      contribution_profit: contributionProfit,
+      net_profit: netProfit,
+      net_margin_pct: netMarginPct,
+      costed_units: costedUnits,
+      cost_coverage_pct: costCoveragePct,
+    },
+  };
+}

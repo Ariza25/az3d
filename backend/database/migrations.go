@@ -68,6 +68,7 @@ func runAutoMigrate(db *gorm.DB) error {
 		&models.MarketplaceTrendingKeyword{},
 		&models.MarketplaceListingTemplate{},
 		&models.MarketplacePublishLog{},
+		&models.ShopeeAutoBoostConfig{},
 	)
 	if err != nil {
 		return err

@@ -31,27 +31,11 @@ export const MarketplaceInsightsTab: React.FC<MarketplaceInsightsTabProps> = ({
         detail: 'Dados reais consultados em tempo real através da API Oficial autenticada com o token da sua conta.',
       };
     }
-    if (source === 'shopee_live') {
-      return {
-        label: 'Shopee Live Engine (Tempo Real)',
-        color: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-500/20 dark:text-amber-400 dark:border-amber-500/30',
-        icon: '⚡',
-        detail: 'Preços e termos populares consultados em tempo real diretamente da Shopee Brasil.',
-      };
-    }
-    if (source === 'crawler_live') {
-      return {
-        label: 'Crawler / Scraper em Tempo Real (Mercado Livre)',
-        color: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-500/20 dark:text-blue-400 dark:border-blue-500/30',
-        icon: '🔍',
-        detail: 'Anúncios concorrentes coletados via crawler público de listagens em tempo real.',
-      };
-    }
     return {
-      label: 'Referência & Estimativa de Mercado',
+      label: 'Referência & Estimativa Local de Mercado',
       color: 'bg-slate-50 text-slate-700 border-slate-200 dark:bg-chumbo-800 dark:text-slate-300 dark:border-chumbo-700',
       icon: '📊',
-      detail: 'Benchmark de referência baseado em custos e parâmetros médios de impressão 3D.',
+      detail: 'Benchmark local de referência baseado em custos e parâmetros médios de impressão 3D (sem scraping).',
     };
   };
 

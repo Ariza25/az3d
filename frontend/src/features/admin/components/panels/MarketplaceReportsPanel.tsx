@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  FileUp,
   Flame,
   History,
   Layers,
@@ -42,10 +43,12 @@ import { MarketIntelligenceSection } from './marketplace-reports/MarketIntellige
 import { PostSaleAndReviewsSection } from './marketplace-reports/PostSaleAndReviewsSection';
 import {
   ChannelBreakdownRow,
+  applyListingUnitCostToReport,
   channelLabel,
   channelShortLabel,
   consolidateStoreReports,
 } from './marketplace-reports/consolidateReports';
+import { ListingCostModal } from './marketplace-reports/ListingCostModal';
 
 interface MarketplaceReportsPanelProps {
   tenantId?: number;
@@ -226,6 +229,10 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   const [busy, setBusy] = useState<'overview' | 'download_pdf' | 'preview_pdf' | null>(null);
   const [activeTab, setActiveTab] = useState<ReportTabId>('overview');
   const tabRefs = useRef<Partial<Record<ReportTabId, HTMLButtonElement | null>>>({});
+  const [costModalTarget, setCostModalTarget] = useState<{
+    item: HubListingMetric;
+    marketplace: 'mercadolivre' | 'shopee';
+  } | null>(null);
 
   // Pagination & filtering state for both listing tables
   const [perfSearch, setPerfSearch] = useState('');
@@ -244,7 +251,52 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     setPerfPage(1);
     setAttnPage(1);
     setActiveTab('overview');
-  }, [report]);
+  }, [report?.marketplace, report?.period_days, report?.generated_at]);
+
+  const handleListingCostSaved = (saved: {
+    itemId: string;
+    marketplace: 'mercadolivre' | 'shopee';
+    unitCost: number;
+  }) => {
+    const bucket = channelSnapshots[filterKey] || {};
+    const targetReport = bucket[saved.marketplace];
+    const nextBucket = { ...bucket };
+    if (targetReport) {
+      nextBucket[saved.marketplace] = applyListingUnitCostToReport(
+        targetReport,
+        saved.itemId,
+        saved.unitCost,
+      );
+    }
+
+    setChannelSnapshots((prev) => ({
+      ...prev,
+      [filterKey]: nextBucket,
+    }));
+
+    if (marketplace === 'all') {
+      const list = [nextBucket.mercadolivre, nextBucket.shopee].filter(
+        (r): r is HubStoreMetricsReport => Boolean(r),
+      );
+      if (list.length > 0) {
+        const merged = consolidateStoreReports(list, days);
+        setReport((curr) => ({
+          ...merged.report,
+          generated_at: curr?.generated_at || merged.report.generated_at,
+        }));
+        setChannelBreakdown(merged.channels);
+      }
+    } else if (nextBucket[saved.marketplace]) {
+      setReport(nextBucket[saved.marketplace]!);
+    } else {
+      setReport((curr) => (curr ? applyListingUnitCostToReport(curr, saved.itemId, saved.unitCost) : curr));
+    }
+
+    onMessage({
+      type: 'success',
+      text: `Custo de produção (${currencyBRL(saved.unitCost, report?.sales.currency_id)}/un.) vinculado ao anúncio ${saved.itemId}. Relatório atualizado!`,
+    });
+  };
 
   const handleSelectMarketplace = (nextMp: HubReportChannelID) => {
     setMarketplace(nextMp);
@@ -352,6 +404,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     const adsCost = s.total_ads_cost || 0;
     const tacosPct = s.tacos_pct ?? (gross > 0 && adsCost > 0 ? (adsCost * 100) / gross : 0);
     const fixedPeriod = s.fixed_costs_period || 0;
+    const contributionProfit = s.contribution_profit ?? netRev - prodCost;
     const netProfit = s.net_profit ?? netRev - prodCost - adsCost - fixedPeriod;
     const netMarginPct = s.net_margin_pct ?? (gross > 0 ? (netProfit * 100) / gross : 0);
     const costedUnits = s.costed_units || 0;
@@ -377,6 +430,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       tacosPct,
       fixedPeriod,
       fixedMonthly: s.fixed_costs_monthly || 0,
+      contributionProfit,
       netProfit,
       netMarginPct,
       costedUnits,
@@ -962,7 +1016,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                    <span>Lucro Líquido Estimado</span>
+                    <span>Lucro Líquido da Operação</span>
                     <Wallet
                       className={`h-4 w-4 ${
                         macroFinancials.netProfit < 0
@@ -986,22 +1040,37 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       {macroFinancials.netMarginPct.toFixed(1)}% margem
                     </span>
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                    Custo prod. {currencyBRL(macroFinancials.prodCost, report.sales.currency_id)}
+                  <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                    Líquido vendas:{' '}
+                    <strong className="tabular-nums text-slate-900 dark:text-white">
+                      {currencyBRL(macroFinancials.contributionProfit, report.sales.currency_id)}
+                    </strong>{' '}
+                    · Prod. 3D {currencyBRL(macroFinancials.prodCost, report.sales.currency_id)}
                     {macroFinancials.adsCost > 0
-                      ? ` · Ads ${currencyBRL(macroFinancials.adsCost, report.sales.currency_id)} (TACOS ${macroFinancials.tacosPct.toFixed(1)}%)`
+                      ? ` · Ads ${currencyBRL(macroFinancials.adsCost, report.sales.currency_id)} (${macroFinancials.tacosPct.toFixed(1)}%)`
                       : ''}
                     {macroFinancials.fixedPeriod > 0
-                      ? ` · Fixos (${report.period_days}d) ${currencyBRL(macroFinancials.fixedPeriod, report.sales.currency_id)}`
+                      ? ` · Fixos ${currencyBRL(macroFinancials.fixedPeriod, report.sales.currency_id)}`
                       : ''}
                   </p>
-                  <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
-                    {report.sales.units_sold > 0 && macroFinancials.costCoveragePct < 100
-                      ? `Cobertura de custo: ${macroFinancials.costCoveragePct.toFixed(0)}% (${macroFinancials.costedUnits}/${report.sales.units_sold} unid.) — precifique no AZ3D para deduzir 100%`
-                      : macroFinancials.costedListings > 0
-                        ? `Custos calculados pela precificação 3D do AZ3D`
-                        : 'Sem custo 3D vinculado: exibindo repasse líquido pós-marketplace'}
-                  </p>
+                  <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-400 dark:text-slate-500">
+                    <span>
+                      {report.sales.units_sold > 0 && macroFinancials.costCoveragePct < 100
+                        ? `Cobertura .3MF: ${macroFinancials.costCoveragePct.toFixed(0)}% (${macroFinancials.costedUnits}/${report.sales.units_sold} un.)`
+                        : macroFinancials.costedListings > 0
+                          ? `Custos 3D (filamento + kWh + embalagem) deduzidos`
+                          : 'Sem .3MF vinculado ainda'}
+                    </span>
+                    {macroFinancials.costCoveragePct < 100 && rankedItems.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => selectTab('listings')}
+                        className="font-bold text-cyan-700 hover:underline dark:text-laser-400"
+                      >
+                        Anexar .3MF →
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1534,21 +1603,48 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
                               {item.has_product_cost ? (
-                                <>
+                                <div className="flex flex-col items-end gap-0.5">
                                   <div className="font-semibold text-slate-700 dark:text-slate-200">
                                     {currencyBRL(item.period_product_cost || 0, item.currency_id)}
                                   </div>
-                                  <div className="text-[10px] text-slate-400">
-                                    {currencyBRL(item.unit_cost || 0, item.currency_id)}/un.
+                                  <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                                    <span>{currencyBRL(item.unit_cost || 0, item.currency_id)}/un.</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setCostModalTarget({
+                                          item,
+                                          marketplace:
+                                            item.marketplace === 'shopee' || report.marketplace === 'shopee'
+                                              ? 'shopee'
+                                              : 'mercadolivre',
+                                        })
+                                      }
+                                      className="font-sans font-bold text-cyan-700 hover:underline dark:text-laser-400"
+                                      title="Atualizar .3MF, kWh ou embalagem deste anúncio"
+                                    >
+                                      Editar
+                                    </button>
                                   </div>
-                                </>
+                                </div>
                               ) : (
-                                <span
-                                  className="text-slate-400"
-                                  title="Vincule e salve a precificação 3D deste produto no catálogo AZ3D para descontar o custo de produção"
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCostModalTarget({
+                                      item,
+                                      marketplace:
+                                        item.marketplace === 'shopee' || report.marketplace === 'shopee'
+                                          ? 'shopee'
+                                          : 'mercadolivre',
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-cyan-300 bg-cyan-50 px-2 py-1 text-[10px] font-bold text-cyan-800 transition hover:bg-cyan-100 dark:border-laser-500/40 dark:bg-laser-500/10 dark:text-laser-300 dark:hover:bg-laser-500/20"
+                                  title="Anexar arquivo .3MF e configurar kWh + embalagem para calcular o lucro líquido real"
                                 >
-                                  —
-                                </span>
+                                  <FileUp className="h-3 w-3" aria-hidden="true" />
+                                  <span>Anexar .3MF</span>
+                                </button>
                               )}
                             </td>
                             <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums">
@@ -1884,6 +1980,15 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
           )}
         </div>
       )}
+
+      <ListingCostModal
+        item={costModalTarget?.item || null}
+        marketplace={costModalTarget?.marketplace || 'mercadolivre'}
+        tenantId={tenantId}
+        currency={report?.sales.currency_id || 'BRL'}
+        onClose={() => setCostModalTarget(null)}
+        onSaved={handleListingCostSaved}
+      />
     </div>
   );
 };
