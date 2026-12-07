@@ -177,7 +177,14 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	runAsync(func() {
 		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, now, 250)
 		if e != nil {
-			addWarn("Falha ao consultar pedidos do período: " + e.Error())
+			warnMsg := "Falha ao consultar pedidos do período: " + e.Error()
+			if strings.Contains(e.Error(), "403") || strings.Contains(e.Error(), "PolicyAgent") {
+				if diag := p.DiagnoseAppPermissions(ctx, accountKey, userID); diag != "" {
+					warnMsg += " — Diagnóstico do aplicativo: " + diag
+					log.Printf("ml_metrics_app_diag: seller=%s %s", userID, diag)
+				}
+			}
+			addWarn(warnMsg)
 			return
 		}
 		orders = list

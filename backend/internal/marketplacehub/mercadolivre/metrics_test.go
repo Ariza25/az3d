@@ -386,3 +386,65 @@ func TestEnrichOrdersFinancialsAndBuildSalesMetrics(t *testing.T) {
 		t.Errorf("unexpected MLB1 agg: %+v", agg1)
 	}
 }
+
+func TestDiagnoseAppPermissions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/applications/1692779396153062":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       1692779396153062,
+				"name":     "AZ3D Integracao",
+				"origin":   "MP",
+				"owner_id": 277527982,
+				"active":   true,
+			})
+		case "/users/3624201494/applications":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"user_id":      "3624201494",
+					"app_id":       "1692779396153062",
+					"date_created": "2026-08-01T12:00:00Z",
+					"scopes":       []string{"read", "offline_access", "urn:mp:payments"},
+				},
+			})
+		case "/users/277527982":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       277527982,
+				"nickname": "CONTA_PESSOAL_DONA",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	store := &fakeHubStore{
+		token: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceMercadoLivre,
+			AccountKey:  "default",
+			AccessToken: "test-token",
+			SellerID:    "3624201494",
+			ExpiresAt:   time.Now().Add(time.Hour),
+		},
+	}
+	p := NewProvider(config.MercadoLivreConfig{
+		ClientID:   "1692779396153062",
+		APIBaseURL: srv.URL,
+	}, store, &http.Client{Timeout: 5 * time.Second})
+
+	diag := p.DiagnoseAppPermissions(context.Background(), "default", "3624201494")
+	for _, want := range []string{
+		"1692779396153062",
+		"AZ3D Integracao",
+		"Origem: MP",
+		"CONTA_PESSOAL_DONA",
+		"277527982",
+		"urn:mp:payments",
+		"ALERTA: escopos urn:mp:*",
+		"ALERTA: app registrado com origem MP",
+	} {
+		if !strings.Contains(diag, want) {
+			t.Errorf("expected %q in diag %q", want, diag)
+		}
+	}
+}

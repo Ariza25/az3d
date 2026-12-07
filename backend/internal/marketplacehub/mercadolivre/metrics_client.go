@@ -976,6 +976,126 @@ func (p *Provider) fetchSellerOrdersWithStrategy(
 	return orders, total, http.StatusOK, nil
 }
 
+// DiagnoseAppPermissions queries Mercado Livre's official /applications/{app_id},
+// /users/{user_id}/applications, and (when owner_id is exposed) /users/{owner_id}
+// to identify which account owns the OAuth app, its origin (ML vs MP), and exact
+// granted scopes when /orders/search returns HTTP 403 PolicyAgent.
+// It never exposes tokens, secrets, emails, or personal buyer/seller PII.
+func (p *Provider) DiagnoseAppPermissions(ctx context.Context, accountKey, userID string) string {
+	appID := strings.TrimSpace(p.cfg.ClientID)
+	parts := make([]string, 0, 8)
+	if appID != "" {
+		parts = append(parts, "App ID: "+appID)
+	}
+
+	var ownerID string
+	var appScopes []string
+	var grantScopes []string
+	var origin string
+
+	if appID != "" {
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/applications/"+url.PathEscape(appID), nil)
+		if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			if m, ok := res.JSON.(map[string]any); ok {
+				name := firstNonEmpty(asString(m["name"]), asString(m["short_name"]))
+				if name != "" {
+					parts = append(parts, fmt.Sprintf("Nome: %q", name))
+				}
+				origin = strings.TrimSpace(asString(m["origin"]))
+				if origin != "" {
+					parts = append(parts, "Origem: "+origin)
+				}
+				if active, ok := m["active"].(bool); ok && !active {
+					parts = append(parts, "Status: INATIVO")
+				}
+				if cert := strings.TrimSpace(asString(m["certification_status"])); cert != "" {
+					parts = append(parts, "Certificação: "+cert)
+				}
+				ownerID = firstNonEmpty(idString(m["owner_id"]), idString(m["user_id"]))
+				if rawScopes, ok := m["scopes"].([]any); ok {
+					for _, s := range rawScopes {
+						if sv := strings.TrimSpace(asString(s)); sv != "" {
+							appScopes = append(appScopes, sv)
+						}
+					}
+				}
+			}
+		} else if res != nil {
+			parts = append(parts, fmt.Sprintf("/applications/%s retornou HTTP %d", appID, res.StatusCode))
+		}
+	}
+
+	if strings.TrimSpace(userID) != "" {
+		res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/users/"+url.PathEscape(strings.TrimSpace(userID))+"/applications", nil)
+		if err == nil && res != nil && res.StatusCode >= 200 && res.StatusCode < 300 {
+			if arr, ok := res.JSON.([]any); ok {
+				for _, entry := range arr {
+					m, ok := entry.(map[string]any)
+					if !ok {
+						continue
+					}
+					entryAppID := idString(m["app_id"])
+					if appID != "" && entryAppID != appID {
+						continue
+					}
+					if rawScopes, ok := m["scopes"].([]any); ok {
+						for _, s := range rawScopes {
+							if sv := strings.TrimSpace(asString(s)); sv != "" {
+								grantScopes = append(grantScopes, sv)
+							}
+						}
+					}
+					if created := strings.TrimSpace(asString(m["date_created"])); created != "" {
+						parts = append(parts, "Autorizado em: "+created)
+					}
+				}
+			}
+		} else if res != nil {
+			parts = append(parts, fmt.Sprintf("/users/%s/applications retornou HTTP %d", userID, res.StatusCode))
+		}
+	}
+
+	if ownerID != "" {
+		ownerDesc := "User ID " + ownerID
+		if ownerID == strings.TrimSpace(userID) {
+			ownerDesc += " (mesma conta conectada)"
+		} else if uRes, uErr := p.doJSON(ctx, accountKey, http.MethodGet, "/users/"+url.PathEscape(ownerID), nil); uErr == nil && uRes != nil && uRes.StatusCode >= 200 && uRes.StatusCode < 300 {
+			if um, ok := uRes.JSON.(map[string]any); ok {
+				if nick := strings.TrimSpace(asString(um["nickname"])); nick != "" {
+					ownerDesc = fmt.Sprintf("%s (User ID %s)", nick, ownerID)
+				}
+			}
+		}
+		parts = append(parts, "Conta dona do app: "+ownerDesc)
+	}
+
+	allScopes := grantScopes
+	if len(allScopes) == 0 {
+		allScopes = appScopes
+	}
+	if len(allScopes) > 0 {
+		parts = append(parts, "Escopos: ["+strings.Join(allScopes, ", ")+"]")
+	} else {
+		parts = append(parts, "Escopos: não retornados pela API")
+	}
+
+	hasMPScope := false
+	for _, sc := range append(append([]string{}, appScopes...), grantScopes...) {
+		if strings.HasPrefix(strings.ToLower(sc), "urn:mp:") {
+			hasMPScope = true
+			break
+		}
+	}
+	if hasMPScope {
+		parts = append(parts, "ALERTA: escopos urn:mp:* (Mercado Pago) presentes no app MeLi")
+	}
+	if strings.EqualFold(origin, "MP") {
+		parts = append(parts, "ALERTA: app registrado com origem MP (Mercado Pago) em vez de ML")
+	}
+
+	return strings.Join(parts, " | ")
+}
+
 // SearchSellerQuestions calls GET /questions/search?seller_id={user_id}&api_version=4.
 func (p *Provider) SearchSellerQuestions(ctx context.Context, accountKey, userID, status string, limit int) ([]QuestionRecord, int, error) {
 	if limit <= 0 || limit > 50 {
