@@ -573,3 +573,233 @@ func TestGetItemComments_ParsesTextPhotosAndReply(t *testing.T) {
 		t.Fatalf("unexpected star-only review: %+v", comments[1])
 	}
 }
+
+func TestRunAutoBoost_WaitsShortCooldownAndBoosts(t *testing.T) {
+	origSleep := boostSleepWithContext
+	defer func() { boostSleepWithContext = origSleep }()
+
+	var slept time.Duration
+	boostSleepWithContext = func(_ context.Context, d time.Duration) error {
+		slept = d
+		return nil
+	}
+
+	boostedCalls := 0
+	boostItemsCalled := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/product/get_boosted_list":
+			boostedCalls++
+			if boostedCalls == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": "",
+					"response": map[string]any{
+						"item_list": []map[string]any{
+							{"item_id": 101, "cooldown_second": 12},
+							{"item_id": 102, "cooldown_second": 12},
+							{"item_id": 103, "cooldown_second": 12},
+							{"item_id": 104, "cooldown_second": 12},
+							{"item_id": 105, "cooldown_second": 12},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_list": []map[string]any{}},
+			})
+		case "/api/v2/product/get_item_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item": []map[string]any{
+						{"item_id": 101},
+						{"item_id": 102},
+						{"item_id": 103},
+						{"item_id": 104},
+						{"item_id": 105},
+					},
+					"has_next_page": false,
+				},
+			})
+		case "/api/v2/product/get_item_base_info":
+			items := make([]map[string]any, 0, 5)
+			for _, id := range []int64{101, 102, 103, 104, 105} {
+				items = append(items, map[string]any{
+					"item_id":     id,
+					"item_name":   "Produto Teste",
+					"item_status": "NORMAL",
+					"stock_info_v2": map[string]any{
+						"seller_stock": []map[string]any{{"stock": 10}},
+					},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_list": items},
+			})
+		case "/api/v2/product/get_item_extra_info":
+			items := make([]map[string]any, 0, 5)
+			for _, id := range []int64{101, 102, 103, 104, 105} {
+				items = append(items, map[string]any{
+					"item_id": id,
+					"sale":    20,
+					"views":   100,
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_list": items},
+			})
+		case "/api/v2/product/boost_item":
+			boostItemsCalled++
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"success_list": map[string]any{
+						"item_id_list": []int64{101, 102, 103, 104, 105},
+					},
+					"failure_list": []any{},
+				},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_1",
+			AccessToken: "tok_test",
+			SellerID:    "555666",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	res, err := p.RunAutoBoost(context.Background(), AutoBoostOptions{
+		AccountKey: "tenant_1",
+		Mode:       "top_sales",
+		MaxItems:   5,
+	})
+	if err != nil {
+		t.Fatalf("RunAutoBoost failed: %v", err)
+	}
+	if slept != 14*time.Second {
+		t.Fatalf("slept = %v, want 14s (12s cooldown + 2s buffer)", slept)
+	}
+	if boostedCalls != 2 {
+		t.Fatalf("get_boosted_list calls = %d, want 2", boostedCalls)
+	}
+	if boostItemsCalled != 1 {
+		t.Fatalf("boost_item calls = %d, want 1", boostItemsCalled)
+	}
+	if res.Status != "boosted" || len(res.BoostedNow) != 5 {
+		t.Fatalf("unexpected result: status=%q boosted=%d msg=%q", res.Status, len(res.BoostedNow), res.Message)
+	}
+}
+
+func TestRunAutoBoost_SkipsWaitWhenCooldownAboveThreshold(t *testing.T) {
+	origSleep := boostSleepWithContext
+	defer func() { boostSleepWithContext = origSleep }()
+
+	sleepCalled := false
+	boostSleepWithContext = func(_ context.Context, _ time.Duration) error {
+		sleepCalled = true
+		return nil
+	}
+
+	boostItemsCalled := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v2/product/get_boosted_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item_list": []map[string]any{
+						{"item_id": 101, "cooldown_second": 120},
+						{"item_id": 102, "cooldown_second": 120},
+						{"item_id": 103, "cooldown_second": 120},
+						{"item_id": 104, "cooldown_second": 120},
+						{"item_id": 105, "cooldown_second": 120},
+					},
+				},
+			})
+		case "/api/v2/product/get_item_list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item":          []map[string]any{{"item_id": 101}},
+					"has_next_page": false,
+				},
+			})
+		case "/api/v2/product/get_item_base_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item_list": []map[string]any{{
+						"item_id":     101,
+						"item_name":   "Produto Teste",
+						"item_status": "NORMAL",
+						"stock_info_v2": map[string]any{
+							"seller_stock": []map[string]any{{"stock": 10}},
+						},
+					}},
+				},
+			})
+		case "/api/v2/product/get_item_extra_info":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_list": []map[string]any{{"item_id": 101, "sale": 20}}},
+			})
+		case "/api/v2/product/boost_item":
+			boostItemsCalled++
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "", "response": map[string]any{}})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_1",
+			AccessToken: "tok_test",
+			SellerID:    "555666",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	res, err := p.RunAutoBoost(context.Background(), AutoBoostOptions{
+		AccountKey: "tenant_1",
+		Mode:       "top_sales",
+		MaxItems:   5,
+	})
+	if err != nil {
+		t.Fatalf("RunAutoBoost failed: %v", err)
+	}
+	if sleepCalled {
+		t.Fatalf("expected no wait when cooldown (120s) exceeds threshold (%ds)", ShopeeMaxShortCooldownWaitSec)
+	}
+	if boostItemsCalled != 0 {
+		t.Fatalf("expected boost_item not to be called")
+	}
+	if res.Status != "cooldown" {
+		t.Fatalf("status = %q, want cooldown", res.Status)
+	}
+}

@@ -16,7 +16,26 @@ const (
 	ShopeeMaxBoostSlots = 5
 	// ShopeeDefaultBoostCooldownSec is Shopee's standard 4-hour (14,400s) cooldown per boosted listing.
 	ShopeeDefaultBoostCooldownSec = 14400
+	// ShopeeMaxShortCooldownWaitSec is the max remaining cooldown (in seconds) RunAutoBoost waits inline
+	// so a 4-hour cron never skips a full cycle due to cold-start or clock drift.
+	ShopeeMaxShortCooldownWaitSec = 45
+	// shopeeCooldownWaitBufferSec adds a small safety margin after cooldown expiry before re-querying Shopee.
+	shopeeCooldownWaitBufferSec = 2
 )
+
+var boostSleepWithContext = func(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // BoostedItem represents a listing currently in Shopee's 4-hour boost slot.
 type BoostedItem struct {
@@ -327,13 +346,64 @@ func (p *Provider) RunAutoBoost(ctx context.Context, opts AutoBoostOptions) (Aut
 		return AutoBoostResult{ExecutedAt: now}, err
 	}
 
-	activeBoosted := make([]BoostedItem, 0, len(currentlyBoosted))
-	minCooldown := 0
-	for _, b := range currentlyBoosted {
-		if b.CooldownSecond > 0 {
-			activeBoosted = append(activeBoosted, b)
-			if minCooldown == 0 || b.CooldownSecond < minCooldown {
-				minCooldown = b.CooldownSecond
+	summarizeBoosted := func(items []BoostedItem) ([]BoostedItem, int) {
+		active := make([]BoostedItem, 0, len(items))
+		minCD := 0
+		for _, b := range items {
+			if b.CooldownSecond > 0 {
+				active = append(active, b)
+				if minCD == 0 || b.CooldownSecond < minCD {
+					minCD = b.CooldownSecond
+				}
+			}
+		}
+		return active, minCD
+	}
+
+	activeBoosted, minCooldown := summarizeBoosted(currentlyBoosted)
+	freeSlots := maxSlots - len(activeBoosted)
+
+	// If all slots are busy only by a few seconds (typical cold-start / clock drift on a 4h cron),
+	// wait inline and refresh active slots once so the cycle is not skipped for another 4 hours.
+	if freeSlots <= 0 && minCooldown > 0 && minCooldown <= ShopeeMaxShortCooldownWaitSec {
+		waitDur := time.Duration(minCooldown+shopeeCooldownWaitBufferSec) * time.Second
+		canWait := true
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if time.Until(deadline) <= waitDur+10*time.Second {
+				canWait = false
+			}
+		}
+		if canWait {
+			if err := boostSleepWithContext(ctx, waitDur); err != nil {
+				return AutoBoostResult{ExecutedAt: time.Now().UTC()}, err
+			}
+			if refreshed, refreshErr := p.GetBoostedList(ctx, opts.AccountKey); refreshErr == nil {
+				now = time.Now().UTC()
+				candInfo := make(map[int64]BoostCandidate, len(candidates))
+				for _, c := range candidates {
+					candInfo[c.ItemID] = c
+				}
+				refreshedByID := make(map[int64]BoostedItem, len(refreshed))
+				enriched := make([]BoostedItem, 0, len(refreshed))
+				for _, b := range refreshed {
+					if c, ok := candInfo[b.ItemID]; ok {
+						b.Title = c.Title
+						b.Sales = c.Sales
+						b.Views = c.Views
+					} else {
+						b.Title = fmt.Sprintf("Item #%d", b.ItemID)
+					}
+					refreshedByID[b.ItemID] = b
+					enriched = append(enriched, b)
+				}
+				for i := range candidates {
+					b, stillListed := refreshedByID[candidates[i].ItemID]
+					candidates[i].Boosted = stillListed && b.CooldownSecond > 0
+					candidates[i].CooldownSecond = b.CooldownSecond
+				}
+				currentlyBoosted = enriched
+				activeBoosted, minCooldown = summarizeBoosted(currentlyBoosted)
+				freeSlots = maxSlots - len(activeBoosted)
 			}
 		}
 	}
@@ -347,7 +417,6 @@ func (p *Provider) RunAutoBoost(ctx context.Context, opts AutoBoostOptions) (Aut
 		Candidates:         candidates,
 	}
 
-	freeSlots := maxSlots - len(activeBoosted)
 	if freeSlots <= 0 {
 		res.Status = "cooldown"
 		res.Message = fmt.Sprintf("Todos os %d slots de boost já estão ativos. Próxima vaga em %s.", maxSlots, formatBoostDuration(minCooldown))

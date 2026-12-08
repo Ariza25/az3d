@@ -336,7 +336,7 @@ func (h *MarketplaceHubHandler) RunShopeeAutoBoostForAllTenants(ctx context.Cont
 		}
 		summary.TenantsChecked++
 
-		runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		runCtx, cancel := context.WithTimeout(ctx, 105*time.Second)
 		res, err := h.executeShopeeAutoBoostForTenant(runCtx, cfg.TenantID, cfg)
 		cancel()
 
