@@ -651,3 +651,9 @@ dialog::backdrop {
   backdrop-filter: blur(4px);
 }
 
+/* Deferred post-interaction form validation styling (modern-web-guidance) */
+.nfe-form :is(input, select, textarea):user-invalid {
+  border-color: #e11d48;
+  box-shadow: 0 0 0 1px rgba(225, 29, 72, 0.25);
+}
+

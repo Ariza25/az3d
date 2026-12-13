@@ -60,6 +60,10 @@ type Config struct {
 	MarketplaceWebhooksEnabled bool
 	CronSecret                 string
 	ShopeeAutoBoostIntervalMin int
+	NFePHPBin                  string
+	NFeCLIPath                 string
+	NFeSchemes                 string
+	NFeExecTimeoutSeconds      int
 }
 
 func LoadConfig() *Config {
@@ -127,6 +131,10 @@ func LoadConfig() *Config {
 		HTTPWriteTimeout:           getEnvInt("HTTP_WRITE_TIMEOUT", 180),
 		CronSecret:                 getEnv("CRON_SECRET", ""),
 		ShopeeAutoBoostIntervalMin: getEnvIntAllowZero("SHOPEE_AUTO_BOOST_INTERVAL_MINUTES", 0),
+		NFePHPBin:                  getEnv("NFE_PHP_BIN", "php"),
+		NFeCLIPath:                 getEnv("NFE_CLI_PATH", "./fiscal/cli.php"),
+		NFeSchemes:                 getEnv("NFE_SCHEMES", ""),
+		NFeExecTimeoutSeconds:      getEnvInt("NFE_EXEC_TIMEOUT_SECONDS", 45),
 	}
 	cfg.validate()
 	return cfg

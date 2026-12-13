@@ -59,6 +59,8 @@ var tenantScopedTables = []string{
 	"marketplace_publish_logs",
 	"shopee_auto_boost_configs",
 	"marketplace_billing_caches",
+	"tenant_fiscal_configs",
+	"fiscal_invoices",
 }
 
 // OpenExistingDB opens the platform database without migrations or bootstrap.

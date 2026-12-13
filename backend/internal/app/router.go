@@ -247,6 +247,22 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 		admin.GET("/chat/conversations/:id/messages", h.Chat.GetTenantConversationMessages)
 		admin.POST("/chat/conversations/:id/messages", h.Chat.SendTenantMessage)
 		admin.GET("/chat/unread-count", h.Chat.GetTenantUnreadChatCount)
+
+		// Emissao de NF-e (modelo 55 - MEI Simples Nacional)
+		nfe := admin.Group("/nfe")
+		{
+			nfe.GET("/health", h.NFe.GetHealth)
+			nfe.GET("/config", h.NFe.GetConfig)
+			nfe.PUT("/config", h.NFe.SaveConfig)
+			nfe.GET("/cep/:cep", h.NFe.LookupCEP)
+			nfe.GET("/invoices", h.NFe.ListInvoices)
+			nfe.POST("/preview", h.NFe.Preview)
+			nfe.POST("/emit", h.NFe.Emit)
+			nfe.GET("/invoices/:id/xml", h.NFe.DownloadXML)
+			nfe.GET("/invoices/:id/pdf", h.NFe.DownloadPDF)
+			nfe.PATCH("/products/:id/fiscal", h.NFe.UpdateProductFiscal)
+			nfe.POST("/products/apply-defaults", h.NFe.ApplyProductFiscalDefaults)
+		}
 	}
 }
 

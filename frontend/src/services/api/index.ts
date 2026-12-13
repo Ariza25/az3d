@@ -9,6 +9,7 @@ export * from './marketplace';
 export * from './marketplaceHub';
 export * from './filaments';
 export * from './chat';
+export * from './nfe';
 
 import { authApi } from './auth';
 import { tenantsApi } from './tenants';
@@ -20,6 +21,7 @@ import { marketplaceApi } from './marketplace';
 import { marketplaceHubApi } from './marketplaceHub';
 import { filamentsApi } from './filaments';
 import { chatApi } from './chat';
+import { nfeApi } from './nfe';
 
 export const api = {
   ...authApi,
@@ -32,6 +34,7 @@ export const api = {
   ...marketplaceHubApi,
   ...filamentsApi,
   ...chatApi,
+  ...nfeApi,
 };
 
 export default api;

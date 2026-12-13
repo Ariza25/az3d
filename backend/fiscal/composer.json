@@ -1,0 +1,14 @@
+{
+  "name": "az3d/fiscal-nfe-cli",
+  "description": "Motor CLI PHP (nfephp-org/sped-nfe + sped-da) chamado pelo backend Go do AZ3D para emissao de NF-e (modelo 55 - MEI) e geracao de XML/DANFE PDF.",
+  "type": "project",
+  "require": {
+    "php": ">=8.1",
+    "nfephp-org/sped-nfe": "^5.1",
+    "nfephp-org/sped-da": "^1.1"
+  },
+  "config": {
+    "optimize-autoloader": true,
+    "sort-packages": true
+  }
+}

@@ -108,6 +108,15 @@ export interface Product {
   source_provider?: string;
   source_external_id?: string;
   source_synced_at?: string;
+  fiscal_title?: string;
+  fiscal_ean?: string;
+  fiscal_ncm?: string;
+  fiscal_cest?: string;
+  fiscal_unit?: string;
+  fiscal_origin?: number;
+  fiscal_csosn?: string;
+  fiscal_net_weight_kg?: number;
+  fiscal_gross_weight_kg?: number;
   created_at?: string;
   updated_at?: string;
   /** Store-only grouping for marketplace listings that represent color siblings. */
@@ -170,4 +179,13 @@ export interface ProductInput {
   model_3d_url?: string;
   slicer_settings?: string;
   pricing_snapshot?: PrintingPricingInput;
+  fiscal_title?: string;
+  fiscal_ean?: string;
+  fiscal_ncm?: string;
+  fiscal_cest?: string;
+  fiscal_unit?: string;
+  fiscal_origin?: number;
+  fiscal_csosn?: string;
+  fiscal_net_weight_kg?: number;
+  fiscal_gross_weight_kg?: number;
 }

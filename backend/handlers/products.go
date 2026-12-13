@@ -737,23 +737,40 @@ func (h *ProductHandler) CreateProduct(c *gin.Context) {
 	}
 
 	product := models.Product{
-		TenantID:    tenantID,
-		Title:       input.Title,
-		Slug:        slug,
-		SKU:         strings.TrimSpace(input.SKU),
-		Description: input.Description,
-		Price:       input.Price,
-		ImageURL:    input.ImageURL,
-		VideoURL:    strings.TrimSpace(input.VideoURL),
-		CategoryID:  input.CategoryID,
-		Material:    input.Material,
-		LayerHeight: input.LayerHeight,
-		PrintTime:   input.PrintTime,
-		Dimensions:  input.Dimensions,
-		Weight:      input.Weight,
-		InStock:     input.InStock,
-		StockQty:    input.StockQty,
-		Status:      status,
+		TenantID:            tenantID,
+		Title:               input.Title,
+		Slug:                slug,
+		SKU:                 strings.TrimSpace(input.SKU),
+		Description:         input.Description,
+		Price:               input.Price,
+		ImageURL:            input.ImageURL,
+		VideoURL:            strings.TrimSpace(input.VideoURL),
+		CategoryID:          input.CategoryID,
+		Material:            input.Material,
+		LayerHeight:         input.LayerHeight,
+		PrintTime:           input.PrintTime,
+		Dimensions:          input.Dimensions,
+		Weight:              input.Weight,
+		InStock:             input.InStock,
+		StockQty:            input.StockQty,
+		Status:              status,
+		FiscalTitle:         strings.TrimSpace(input.FiscalTitle),
+		FiscalEAN:           firstNonEmpty(strings.TrimSpace(input.FiscalEAN), "SEM GTIN"),
+		FiscalNCM:           firstNonEmpty(strings.TrimSpace(input.FiscalNCM), "39264000"),
+		FiscalCEST:          strings.TrimSpace(input.FiscalCEST),
+		FiscalUnit:          strings.ToUpper(firstNonEmpty(strings.TrimSpace(input.FiscalUnit), "UN")),
+		FiscalCSOSN:         firstNonEmpty(strings.TrimSpace(input.FiscalCSOSN), "400"),
+		FiscalNetWeightKG:   parseWeightToKG(input.Weight),
+		FiscalGrossWeightKG: defaultGrossWeightKG(parseWeightToKG(input.Weight)),
+	}
+	if input.FiscalOrigin != nil {
+		product.FiscalOrigin = *input.FiscalOrigin
+	}
+	if input.FiscalNetWeightKG != nil && *input.FiscalNetWeightKG >= 0 {
+		product.FiscalNetWeightKG = *input.FiscalNetWeightKG
+	}
+	if input.FiscalGrossWeightKG != nil && *input.FiscalGrossWeightKG >= 0 {
+		product.FiscalGrossWeightKG = *input.FiscalGrossWeightKG
 	}
 
 	if err := database.DB.Create(&product).Error; err != nil {
@@ -861,6 +878,33 @@ func (h *ProductHandler) UpdateProduct(c *gin.Context) {
 	product.StockQty = input.StockQty
 	if input.Status != "" {
 		product.Status = input.Status
+	}
+	if strings.TrimSpace(input.FiscalTitle) != "" {
+		product.FiscalTitle = strings.TrimSpace(input.FiscalTitle)
+	}
+	if strings.TrimSpace(input.FiscalEAN) != "" {
+		product.FiscalEAN = strings.TrimSpace(input.FiscalEAN)
+	}
+	if strings.TrimSpace(input.FiscalNCM) != "" {
+		product.FiscalNCM = strings.TrimSpace(input.FiscalNCM)
+	}
+	if strings.TrimSpace(input.FiscalCEST) != "" {
+		product.FiscalCEST = strings.TrimSpace(input.FiscalCEST)
+	}
+	if strings.TrimSpace(input.FiscalUnit) != "" {
+		product.FiscalUnit = strings.ToUpper(strings.TrimSpace(input.FiscalUnit))
+	}
+	if input.FiscalOrigin != nil {
+		product.FiscalOrigin = *input.FiscalOrigin
+	}
+	if strings.TrimSpace(input.FiscalCSOSN) != "" {
+		product.FiscalCSOSN = strings.TrimSpace(input.FiscalCSOSN)
+	}
+	if input.FiscalNetWeightKG != nil && *input.FiscalNetWeightKG >= 0 {
+		product.FiscalNetWeightKG = *input.FiscalNetWeightKG
+	}
+	if input.FiscalGrossWeightKG != nil && *input.FiscalGrossWeightKG >= 0 {
+		product.FiscalGrossWeightKG = *input.FiscalGrossWeightKG
 	}
 
 	if err := database.DB.Save(&product).Error; err != nil {

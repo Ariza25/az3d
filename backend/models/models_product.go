@@ -53,6 +53,17 @@ type Product struct {
 	SourceExternalID string     `gorm:"size:120;index" json:"source_external_id"`
 	SourceSyncedAt   *time.Time `json:"source_synced_at,omitempty"`
 
+	// Pre-registro fiscal para NF-e (modelo 55 - MEI)
+	FiscalTitle         string  `gorm:"size:120" json:"fiscal_title"`
+	FiscalEAN           string  `gorm:"size:20;default:'SEM GTIN'" json:"fiscal_ean"`
+	FiscalNCM           string  `gorm:"size:12;default:'39264000'" json:"fiscal_ncm"`
+	FiscalCEST          string  `gorm:"size:12" json:"fiscal_cest"`
+	FiscalUnit          string  `gorm:"size:10;default:'UN'" json:"fiscal_unit"`
+	FiscalOrigin        int     `gorm:"default:0" json:"fiscal_origin"`
+	FiscalCSOSN         string  `gorm:"size:6;default:'400'" json:"fiscal_csosn"`
+	FiscalNetWeightKG   float64 `gorm:"default:0" json:"fiscal_net_weight_kg"`
+	FiscalGrossWeightKG float64 `gorm:"default:0" json:"fiscal_gross_weight_kg"`
+
 	CreatedAt time.Time      `json:"created_at"`
 	UpdatedAt time.Time      `json:"updated_at"`
 	DeletedAt gorm.DeletedAt `gorm:"index" json:"-"`
@@ -225,26 +236,35 @@ type Custom3DQuoteInput struct {
 }
 
 type ProductInput struct {
-	Title       string                   `json:"title" binding:"required"`
-	Slug        string                   `json:"slug"`
-	SKU         string                   `json:"sku"`
-	Description string                   `json:"description"`
-	Price       float64                  `json:"price" binding:"required"`
-	ImageURL    string                   `json:"image_url"`
-	VideoURL    string                   `json:"video_url"`
-	CategoryID  uint                     `json:"category_id" binding:"required"`
-	Material    string                   `json:"material"`
-	LayerHeight string                   `json:"layer_height"`
-	PrintTime   string                   `json:"print_time"`
-	Dimensions  string                   `json:"dimensions"`
-	Weight      string                   `json:"weight"`
-	InStock     bool                     `json:"in_stock"`
-	StockQty    int                      `json:"stock_qty"`
-	Status      string                   `json:"status"`
-	ColorImages []ProductColorImageInput `json:"color_images"`
-	Variants    []ProductVariantInput    `json:"variants"`
-	ColorStocks []ProductColorStockInput `json:"color_stocks"`
-	Pricing     *PricingCalculationInput `json:"pricing_snapshot"`
+	Title               string                   `json:"title" binding:"required"`
+	Slug                string                   `json:"slug"`
+	SKU                 string                   `json:"sku"`
+	Description         string                   `json:"description"`
+	Price               float64                  `json:"price" binding:"required"`
+	ImageURL            string                   `json:"image_url"`
+	VideoURL            string                   `json:"video_url"`
+	CategoryID          uint                     `json:"category_id" binding:"required"`
+	Material            string                   `json:"material"`
+	LayerHeight         string                   `json:"layer_height"`
+	PrintTime           string                   `json:"print_time"`
+	Dimensions          string                   `json:"dimensions"`
+	Weight              string                   `json:"weight"`
+	InStock             bool                     `json:"in_stock"`
+	StockQty            int                      `json:"stock_qty"`
+	Status              string                   `json:"status"`
+	ColorImages         []ProductColorImageInput `json:"color_images"`
+	Variants            []ProductVariantInput    `json:"variants"`
+	ColorStocks         []ProductColorStockInput `json:"color_stocks"`
+	Pricing             *PricingCalculationInput `json:"pricing_snapshot"`
+	FiscalTitle         string                   `json:"fiscal_title"`
+	FiscalEAN           string                   `json:"fiscal_ean"`
+	FiscalNCM           string                   `json:"fiscal_ncm"`
+	FiscalCEST          string                   `json:"fiscal_cest"`
+	FiscalUnit          string                   `json:"fiscal_unit"`
+	FiscalOrigin        *int                     `json:"fiscal_origin"`
+	FiscalCSOSN         string                   `json:"fiscal_csosn"`
+	FiscalNetWeightKG   *float64                 `json:"fiscal_net_weight_kg"`
+	FiscalGrossWeightKG *float64                 `json:"fiscal_gross_weight_kg"`
 }
 
 type ProductColorImageInput struct {

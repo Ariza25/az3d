@@ -9,3 +9,4 @@ export * from './orders';
 export * from './marketplace';
 export * from './marketplaceHub';
 export * from './filament';
+export * from './nfe';

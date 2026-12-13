@@ -31,6 +31,7 @@ import { ThreeMfSplitterTab } from './ThreeMfSplitterTab';
 import { Studio3DTab } from './Studio3DTab';
 import { TenantChatPanel } from './TenantChatPanel';
 import { PromotionsManagementPanel } from './PromotionsManagementPanel';
+import { AdminNFeTab } from './AdminNFeTab';
 import {
   Store,
   AlertCircle,
@@ -42,6 +43,7 @@ export type AdminSection =
   | 'dashboard'
   | 'products'
   | 'orders'
+  | 'nfe'
   | 'promotions'
   | 'chat'
   | 'pipeline'
@@ -429,6 +431,16 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
                 onSaveShipment={onSaveShipment}
                 onSyncAllTracking={onSyncAllTracking}
                 onStatusChange={onStatusChange}
+              />
+            )}
+
+            {activeTab === 'nfe' && (
+              <AdminNFeTab
+                tenantId={activeTenant?.id}
+                orders={orders}
+                products={products}
+                onRefreshProducts={onRefreshProducts}
+                onMessage={onMessage}
               />
             )}
 

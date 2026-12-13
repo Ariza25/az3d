@@ -70,6 +70,8 @@ func runAutoMigrate(db *gorm.DB) error {
 		&models.MarketplacePublishLog{},
 		&models.ShopeeAutoBoostConfig{},
 		&models.MarketplaceBillingCache{},
+		&models.TenantFiscalConfig{},
+		&models.FiscalInvoice{},
 	)
 	if err != nil {
 		return err
@@ -79,6 +81,12 @@ func runAutoMigrate(db *gorm.DB) error {
 	db.Exec("UPDATE marketplace_accounts SET sync_catalog = true WHERE sync_catalog IS NULL")
 	db.Exec("UPDATE marketplace_webhook_events SET dedup_key = 'legacy-' || id::text WHERE dedup_key IS NULL OR dedup_key = ''")
 	db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_marketplace_webhook_dedup_key ON marketplace_webhook_events (dedup_key)")
+
+	// Pre-registro fiscal padrao MEI (NCM 39264000, CSOSN 400, UN, SEM GTIN) para produtos existentes
+	db.Exec("UPDATE products SET fiscal_ncm = '39264000' WHERE fiscal_ncm IS NULL OR fiscal_ncm = ''")
+	db.Exec("UPDATE products SET fiscal_csosn = '400' WHERE fiscal_csosn IS NULL OR fiscal_csosn = ''")
+	db.Exec("UPDATE products SET fiscal_unit = 'UN' WHERE fiscal_unit IS NULL OR fiscal_unit = ''")
+	db.Exec("UPDATE products SET fiscal_ean = 'SEM GTIN' WHERE fiscal_ean IS NULL OR fiscal_ean = ''")
 
 	// Converte imagens do catálogo do Mercado Livre para formato WebP para acelerar carregamento
 	db.Exec(`UPDATE products 

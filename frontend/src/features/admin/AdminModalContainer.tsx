@@ -29,6 +29,7 @@ import {
   Wand2,
   Send,
   FileText,
+  FileCheck2,
 } from 'lucide-react';
 import { AdminModalView, AdminSection } from './components/AdminModalView';
 
@@ -67,6 +68,7 @@ const initialAdminSection = (): AdminSection => {
       'dashboard',
       'products',
       'orders',
+      'nfe',
       'promotions',
       'pipeline',
       'inventory',
@@ -122,11 +124,11 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
   const loadTenantData = async (section: AdminSection = activeTab) => {
     if (!activeTenant) return;
     try {
-      if (['dashboard', 'products', 'inventory', 'marketplaces', 'marketplace_publisher'].includes(section)) {
+      if (['dashboard', 'products', 'inventory', 'marketplaces', 'marketplace_publisher', 'nfe'].includes(section)) {
         const prodData = await api.getAdminProducts(activeTenant.id);
         setProducts(prodData);
       }
-      if (['dashboard', 'orders', 'pipeline', 'inventory'].includes(section)) {
+      if (['dashboard', 'orders', 'pipeline', 'inventory', 'nfe'].includes(section)) {
         const ordData = await api.getAdminOrders(activeTenant.id);
         setOrders(ordData);
       }
@@ -295,6 +297,7 @@ export const AdminModalContainer: React.FC<AdminModalContainerProps> = ({
     { id: 'dashboard', label: 'Visão geral', icon: <BarChart3 className="h-4 w-4" />, group: 'Loja & Vendas' },
     { id: 'products', label: 'Produtos', icon: <Package className="h-4 w-4" />, badge: products.length, group: 'Loja & Vendas' },
     { id: 'orders', label: 'Pedidos e envios', icon: <ShoppingBag className="h-4 w-4" />, badge: orders.length, group: 'Loja & Vendas' },
+    { id: 'nfe', label: 'Notas Fiscais (NF-e)', icon: <FileCheck2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />, group: 'Loja & Vendas' },
     { id: 'promotions', label: 'Cupons & Promoções', icon: <Tag className="h-4 w-4" />, group: 'Loja & Vendas' },
     { id: 'chat', label: 'Mensagens & Chat', icon: <MessageSquare className="h-4 w-4" />, badge: unreadChatCount > 0 ? unreadChatCount : undefined, group: 'Loja & Vendas' },
     { id: 'pipeline', label: 'Pipeline 3D', icon: <Clock className="h-4 w-4" />, group: 'Produção & Estoque' },

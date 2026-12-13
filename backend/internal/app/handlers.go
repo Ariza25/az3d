@@ -26,6 +26,7 @@ type Handlers struct {
 	Filament       *handlers.FilamentHandler
 	Quote          *handlers.QuoteHandler
 	MercadoPago    *handlers.MercadoPagoHandler
+	NFe            *handlers.NFeHandler
 }
 
 // NewHandlers creates and initializes all handlers with their required dependencies.
@@ -50,5 +51,6 @@ func NewHandlers(cfg *config.Config, db *gorm.DB) *Handlers {
 		Filament:       handlers.NewFilamentHandler(),
 		Quote:          handlers.NewQuoteHandler(cfg),
 		MercadoPago:    mercadoPagoHandler,
+		NFe:            handlers.NewNFeHandler(cfg),
 	}
 }
