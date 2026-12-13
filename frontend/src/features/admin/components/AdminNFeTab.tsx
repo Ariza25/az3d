@@ -18,7 +18,7 @@ import {
 import { api } from '../../../services/api';
 import { NFeConfigPanel } from './nfe/NFeConfigPanel';
 import { NFeEmitPanel } from './nfe/NFeEmitPanel';
-import { NFeHistoryPanel } from './nfe/NFeHistoryPanel';
+import { NFeHistoryPanel, getCurrentYearMonth } from './nfe/NFeHistoryPanel';
 import { NFeProductsFiscalPanel } from './nfe/NFeProductsFiscalPanel';
 
 type NFeSubTab = 'emit' | 'items' | 'config' | 'history';
@@ -80,40 +80,70 @@ export const AdminNFeTab: React.FC<AdminNFeTabProps> = ({
   const [config, setConfig] = useState<TenantFiscalConfig>(EMPTY_CONFIG);
   const [health, setHealth] = useState<NFeHealthStatus | null>(null);
   const [invoices, setInvoices] = useState<FiscalInvoice[]>([]);
+  const [selectedMonth, setSelectedMonth] = useState<string>(getCurrentYearMonth);
   const [loading, setLoading] = useState(true);
 
-  const loadAll = useCallback(async () => {
+  const loadInvoices = useCallback(
+    async (month: string) => {
+      if (!tenantId) return;
+      setLoading(true);
+      try {
+        const invRes = await api.listNFeInvoices(tenantId, { month });
+        setInvoices(invRes || []);
+      } catch (err: any) {
+        onMessage({
+          type: 'error',
+          text: err.message || 'Erro ao carregar histórico de notas fiscais.',
+        });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [tenantId, onMessage],
+  );
+
+  const loadConfigAndHealth = useCallback(async () => {
     if (!tenantId) return;
-    setLoading(true);
     try {
-      const [cfgRes, healthRes, invRes] = await Promise.all([
+      const [cfgRes, healthRes] = await Promise.all([
         api.getNFeConfig(tenantId),
         api.getNFeHealth(tenantId),
-        api.listNFeInvoices(tenantId),
       ]);
       setConfig(cfgRes);
       setHealth(healthRes);
-      setInvoices(invRes || []);
     } catch (err: any) {
       onMessage({
         type: 'error',
         text: err.message || 'Erro ao carregar módulo fiscal NF-e.',
       });
-    } finally {
-      setLoading(false);
     }
   }, [tenantId, onMessage]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    void loadConfigAndHealth();
+  }, [loadConfigAndHealth]);
+
+  useEffect(() => {
+    void loadInvoices(selectedMonth);
+  }, [loadInvoices, selectedMonth]);
+
+  const handleMonthChange = (month: string) => {
+    setSelectedMonth(month);
+  };
 
   const handleInvoiceEmitted = (invoice: FiscalInvoice) => {
-    setInvoices((prev) => [invoice, ...prev]);
+    const currentMonth = getCurrentYearMonth();
+    if (selectedMonth === 'all' || selectedMonth === currentMonth) {
+      setInvoices((prev) => [invoice, ...prev]);
+    }
     setConfig((prev) => ({
       ...prev,
       next_nfe_number: Math.max(prev.next_nfe_number, invoice.numero + 1),
     }));
+  };
+
+  const handleInvoiceUpdated = (updated: FiscalInvoice) => {
+    setInvoices((prev) => prev.map((item) => (item.id === updated.id ? updated : item)));
   };
 
   return (
@@ -231,7 +261,7 @@ export const AdminNFeTab: React.FC<AdminNFeTabProps> = ({
             }`}
           >
             <History className="h-3.5 w-3.5" aria-hidden="true" />
-            Notas Emitidas (XML / PDF)
+            Histórico (por mês)
             {invoices.length > 0 && (
               <span className="rounded-full bg-white/25 px-1.5 py-0.5 text-[10px] font-extrabold">
                 {invoices.length}
@@ -279,7 +309,10 @@ export const AdminNFeTab: React.FC<AdminNFeTabProps> = ({
           tenantId={tenantId}
           invoices={invoices}
           loading={loading}
-          onRefresh={() => void loadAll()}
+          selectedMonth={selectedMonth}
+          onMonthChange={handleMonthChange}
+          onRefresh={() => void loadInvoices(selectedMonth)}
+          onInvoiceUpdated={handleInvoiceUpdated}
           onMessage={onMessage}
         />
       )}

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"az3d-backend/config"
 	"az3d-backend/database"
@@ -389,26 +390,74 @@ func (h *NFeHandler) LookupCEP(c *gin.Context) {
 	})
 }
 
+// parseMonthRangeBRT parses "YYYY-MM" into [start, end) boundaries in UTC equivalent to America/Sao_Paulo (-03:00).
+func parseMonthRangeBRT(monthStr string) (time.Time, time.Time, error) {
+	trimmed := strings.TrimSpace(monthStr)
+	brt := time.FixedZone("BRT", -3*3600)
+	t, err := time.ParseInLocation("2006-01", trimmed, brt)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("formato de mes invalido (use YYYY-MM)")
+	}
+	start := t.UTC()
+	end := t.AddDate(0, 1, 0).UTC()
+	return start, end, nil
+}
+
 // ListInvoices lists emitted NF-e records for the active tenant without heavy XML/PDF blobs.
+// Supports optional query filters: month=YYYY-MM, status=authorized|cancelled|rejected|error, ambiente=1|2, q=<search>.
 func (h *NFeHandler) ListInvoices(c *gin.Context) {
 	tenantID := getTenantID(c)
 
 	type invoiceRow struct {
 		models.FiscalInvoice
-		XMLSize int `gorm:"column:xml_size"`
-		PDFSize int `gorm:"column:pdf_size"`
+		XMLSize       int `gorm:"column:xml_size"`
+		PDFSize       int `gorm:"column:pdf_size"`
+		CancelXMLSize int `gorm:"column:cancel_xml_size"`
+	}
+
+	query := database.DB.Table("fiscal_invoices").
+		Select(`id, tenant_id, order_id, ambiente, modelo, serie, numero, natureza_operacao,
+			chave_acesso, protocolo, status, cstat, motivo, dest_nome, dest_cpf_cnpj, dest_uf,
+			valor_total, cancel_protocolo, cancel_justificativa, cancelled_at, issued_at, created_at, updated_at,
+			COALESCE(LENGTH(authorized_xml), 0) AS xml_size,
+			COALESCE(LENGTH(danfe_pdf_base64), 0) AS pdf_size,
+			COALESCE(LENGTH(cancel_event_xml), 0) AS cancel_xml_size`).
+		Where("tenant_id = ?", tenantID)
+
+	if monthParam := strings.TrimSpace(c.Query("month")); monthParam != "" && monthParam != "all" {
+		start, end, err := parseMonthRangeBRT(monthParam)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		query = query.Where("COALESCE(issued_at, created_at) >= ? AND COALESCE(issued_at, created_at) < ?", start, end)
+	}
+
+	if statusParam := strings.ToLower(strings.TrimSpace(c.Query("status"))); statusParam != "" && statusParam != "all" {
+		query = query.Where("status = ?", statusParam)
+	}
+
+	if ambParam := strings.TrimSpace(c.Query("ambiente")); ambParam == "1" || ambParam == "2" {
+		query = query.Where("ambiente = ?", ambParam)
+	}
+
+	if search := strings.TrimSpace(c.Query("q")); search != "" {
+		like := "%" + search + "%"
+		digits := fiscal.CleanDigits(search)
+		if digits != "" {
+			query = query.Where(
+				"dest_nome ILIKE ? OR dest_cpf_cnpj LIKE ? OR chave_acesso LIKE ? OR CAST(numero AS TEXT) = ?",
+				like, "%"+digits+"%", "%"+digits+"%", digits,
+			)
+		} else {
+			query = query.Where("dest_nome ILIKE ? OR chave_acesso ILIKE ?", like, like)
+		}
 	}
 
 	var rows []invoiceRow
-	err := database.DB.Table("fiscal_invoices").
-		Select(`id, tenant_id, order_id, ambiente, modelo, serie, numero, natureza_operacao,
-			chave_acesso, protocolo, status, cstat, motivo, dest_nome, dest_cpf_cnpj, dest_uf,
-			valor_total, issued_at, created_at, updated_at,
-			COALESCE(LENGTH(authorized_xml), 0) AS xml_size,
-			COALESCE(LENGTH(danfe_pdf_base64), 0) AS pdf_size`).
-		Where("tenant_id = ?", tenantID).
-		Order("id DESC").
-		Limit(100).
+	err := query.
+		Order("COALESCE(issued_at, created_at) DESC, id DESC").
+		Limit(500).
 		Scan(&rows).Error
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Erro ao listar notas fiscais"})
@@ -420,6 +469,7 @@ func (h *NFeHandler) ListInvoices(c *gin.Context) {
 		inv := r.FiscalInvoice
 		inv.HasXML = r.XMLSize > 0
 		inv.HasPDF = r.PDFSize > 0 || r.XMLSize > 0 // PDF pode ser gerado sob demanda do XML
+		inv.HasCancelXML = r.CancelXMLSize > 0
 		invoices = append(invoices, inv)
 	}
 
@@ -427,21 +477,21 @@ func (h *NFeHandler) ListInvoices(c *gin.Context) {
 }
 
 type preparedNFe struct {
-	NotaPayload    fiscal.NotaPayload
-	SanitizedNota  fiscal.NotaPayload
-	ValorProdutos  float64
-	ValorFrete     float64
-	ValorDesconto  float64
-	ValorTotal     float64
-	PesoLiquidoKG  float64
-	PesoBrutoKG    float64
-	Serie          int
-	Numero         int64
-	NatOp          string
-	DestDoc        string
-	DestUF         string
-	Schemes        string
-	GerarPDF       bool
+	NotaPayload   fiscal.NotaPayload
+	SanitizedNota fiscal.NotaPayload
+	ValorProdutos float64
+	ValorFrete    float64
+	ValorDesconto float64
+	ValorTotal    float64
+	PesoLiquidoKG float64
+	PesoBrutoKG   float64
+	Serie         int
+	Numero        int64
+	NatOp         string
+	DestDoc       string
+	DestUF        string
+	Schemes       string
+	GerarPDF      bool
 }
 
 func (h *NFeHandler) buildPreparedNFe(fcfg *models.TenantFiscalConfig, input *models.EmitNFeInput) (*preparedNFe, error) {
@@ -931,6 +981,141 @@ func (h *NFeHandler) Emit(c *gin.Context) {
 	invoice.HasPDF = strings.TrimSpace(invoice.DanfePDFBase64) != "" || invoice.HasXML
 
 	c.JSON(http.StatusCreated, invoice)
+}
+
+// CancelInvoice sends an official NF-e cancellation event (110111) to SEFAZ and persists the <procEventoNFe> XML.
+func (h *NFeHandler) CancelInvoice(c *gin.Context) {
+	tenantID := getTenantID(c)
+
+	var input models.CancelNFeInput
+	if err := c.ShouldBindJSON(&input); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Informe a justificativa do cancelamento (minimo 15 caracteres)"})
+		return
+	}
+
+	just := strings.TrimSpace(input.Justificativa)
+	justLen := utf8.RuneCountInString(just)
+	if justLen < 15 || justLen > 255 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "A justificativa do cancelamento deve ter entre 15 e 255 caracteres"})
+		return
+	}
+
+	inv, ok := h.findInvoiceForTenant(c, tenantID)
+	if !ok {
+		return
+	}
+
+	if inv.Status == "cancelled" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Esta NF-e ja esta cancelada"})
+		return
+	}
+	if inv.Status != "authorized" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Apenas NF-e autorizadas podem ser canceladas na SEFAZ"})
+		return
+	}
+	if len(fiscal.CleanDigits(inv.ChaveAcesso)) != 44 || strings.TrimSpace(inv.Protocolo) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "NF-e sem chave de acesso ou protocolo de autorizacao para cancelar"})
+		return
+	}
+
+	var fcfg models.TenantFiscalConfig
+	if err := database.DB.Where("tenant_id = ?", tenantID).First(&fcfg).Error; err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Configuracao fiscal do emitente nao encontrada para cancelar a NF-e"})
+		return
+	}
+
+	pfxBase64, err := utils.DecryptString(fcfg.EncryptedCertificatePFX, h.cfg.CredentialEncryptionKey)
+	if err != nil || strings.TrimSpace(pfxBase64) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Certificado Digital A1 (.pfx) nao disponivel para assinar o cancelamento"})
+		return
+	}
+	certPass, err := utils.DecryptString(fcfg.EncryptedCertificatePass, h.cfg.CredentialEncryptionKey)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Senha do Certificado Digital A1 indisponivel"})
+		return
+	}
+
+	// Usa o ambiente ORIGINAL em que a nota foi emitida (Homologacao ou Producao).
+	amb := inv.Ambiente
+	if amb != 1 && amb != 2 {
+		amb = fcfg.Ambiente
+	}
+
+	cancelReq := fiscal.CancelRequest{
+		Config: fiscal.SPEDConfig{
+			Atualizacao: time.Now().Format("2006-01-02 15:04:05"),
+			TpAmb:       amb,
+			RazaoSocial: fcfg.RazaoSocial,
+			SiglaUF:     fcfg.UF,
+			CNPJ:        fcfg.CNPJ,
+			Schemes:     firstNonEmpty(fcfg.Schemes, h.cfg.NFeSchemes),
+			Versao:      "4.00",
+		},
+		CertPFXBase64: pfxBase64,
+		CertPassword:  certPass,
+		Chave:         fiscal.CleanDigits(inv.ChaveAcesso),
+		Protocolo:     strings.TrimSpace(inv.Protocolo),
+		Justificativa: just,
+	}
+
+	res, runErr := h.runner.Cancel(c.Request.Context(), cancelReq)
+	if runErr != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": runErr.Error()})
+		return
+	}
+	if res == nil || !res.OK {
+		motivo := "Evento de cancelamento rejeitado pela SEFAZ"
+		if res != nil {
+			motivo = firstNonEmpty(res.Motivo, res.Erro, motivo)
+			if res.CStat != "" {
+				motivo = fmt.Sprintf("SEFAZ [%s]: %s", res.CStat, motivo)
+			}
+		}
+		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": motivo})
+		return
+	}
+
+	now := time.Now().UTC()
+	inv.Status = "cancelled"
+	inv.CStat = res.CStat
+	inv.Motivo = res.Motivo
+	inv.CancelProtocolo = res.ProtocoloCancelamento
+	inv.CancelJustificativa = just
+	inv.CancelEventXML = res.XMLCancelamento
+	inv.CancelledAt = &now
+
+	if err := database.DB.Save(inv).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "NF-e cancelada na SEFAZ, mas houve erro ao atualizar no banco: " + err.Error()})
+		return
+	}
+
+	inv.HasXML = strings.TrimSpace(inv.AuthorizedXML) != ""
+	inv.HasPDF = strings.TrimSpace(inv.DanfePDFBase64) != "" || inv.HasXML
+	inv.HasCancelXML = strings.TrimSpace(inv.CancelEventXML) != ""
+
+	c.JSON(http.StatusOK, inv)
+}
+
+// DownloadCancelXML serves the legally valid <procEventoNFe> XML for a cancelled NF-e.
+func (h *NFeHandler) DownloadCancelXML(c *gin.Context) {
+	tenantID := getTenantID(c)
+	inv, ok := h.findInvoiceForTenant(c, tenantID)
+	if !ok {
+		return
+	}
+
+	if strings.TrimSpace(inv.CancelEventXML) == "" {
+		c.JSON(http.StatusNotFound, gin.H{"error": "XML do evento de cancelamento nao disponivel para esta nota"})
+		return
+	}
+
+	filename := fmt.Sprintf("nfe-%d-%d-cancelamento.xml", inv.Serie, inv.Numero)
+	if inv.ChaveAcesso != "" {
+		filename = fmt.Sprintf("%s-canc-nfe.xml", inv.ChaveAcesso)
+	}
+
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	c.Data(http.StatusOK, "application/xml; charset=utf-8", []byte(inv.CancelEventXML))
 }
 
 // DownloadXML serves the legally valid <nfeProc> XML file.

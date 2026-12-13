@@ -260,6 +260,8 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 			nfe.POST("/emit", h.NFe.Emit)
 			nfe.GET("/invoices/:id/xml", h.NFe.DownloadXML)
 			nfe.GET("/invoices/:id/pdf", h.NFe.DownloadPDF)
+			nfe.POST("/invoices/:id/cancel", h.NFe.CancelInvoice)
+			nfe.GET("/invoices/:id/cancel-xml", h.NFe.DownloadCancelXML)
 			nfe.PATCH("/products/:id/fiscal", h.NFe.UpdateProductFiscal)
 			nfe.POST("/products/apply-defaults", h.NFe.ApplyProductFiscalDefaults)
 		}

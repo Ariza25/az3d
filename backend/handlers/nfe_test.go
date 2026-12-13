@@ -20,6 +20,8 @@ type fakeFiscalRunner struct {
 	previewErr error
 	emitRes    *fiscal.EmitResult
 	emitErr    error
+	cancelRes  *fiscal.CancelResult
+	cancelErr  error
 	pdfBytes   []byte
 	pdfErr     error
 }
@@ -45,6 +47,19 @@ func (f *fakeFiscalRunner) Preview(_ context.Context, _ fiscal.PreviewRequest) (
 
 func (f *fakeFiscalRunner) Emit(_ context.Context, _ fiscal.EmitRequest) (*fiscal.EmitResult, error) {
 	return f.emitRes, f.emitErr
+}
+
+func (f *fakeFiscalRunner) Cancel(_ context.Context, _ fiscal.CancelRequest) (*fiscal.CancelResult, error) {
+	if f.cancelRes != nil || f.cancelErr != nil {
+		return f.cancelRes, f.cancelErr
+	}
+	return &fiscal.CancelResult{
+		OK:                    true,
+		CStat:                 "135",
+		Motivo:                "Evento registrado e vinculado a NF-e",
+		ProtocoloCancelamento: "141260000000999",
+		XMLCancelamento:       "<procEventoNFe/>",
+	}, nil
 }
 
 func (f *fakeFiscalRunner) RenderDANFE(_ context.Context, _ string, _ string) ([]byte, error) {
@@ -195,5 +210,21 @@ func TestNFePreviewEndpoint(t *testing.T) {
 	}
 	if body["engine_rendered"] != true || body["pdf_base64"] != "JVBERi0xLjQ=" {
 		t.Fatalf("preview do motor PHP inesperado: %+v", body)
+	}
+}
+
+func TestParseMonthRangeBRT(t *testing.T) {
+	start, end, err := parseMonthRangeBRT("2026-12")
+	if err != nil {
+		t.Fatalf("esperava mes valido, obteve erro: %v", err)
+	}
+	if start.Format("2006-01-02T15:04:05Z") != "2026-12-01T03:00:00Z" {
+		t.Fatalf("inicio BRT->UTC inesperado: %s", start.Format("2006-01-02T15:04:05Z"))
+	}
+	if end.Format("2006-01-02T15:04:05Z") != "2027-01-01T03:00:00Z" {
+		t.Fatalf("fim BRT->UTC inesperado: %s", end.Format("2006-01-02T15:04:05Z"))
+	}
+	if _, _, err := parseMonthRangeBRT("2026-13"); err == nil {
+		t.Fatalf("esperava erro para mes invalido")
 	}
 }

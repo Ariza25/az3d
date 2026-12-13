@@ -505,6 +505,72 @@ try {
         ]);
     }
 
+    if ($action === 'cancelar') {
+        $config = $input['config'] ?? [];
+        $config['schemes'] = resolveScheme((string)($config['schemes'] ?? ''));
+        $config['versao'] = (string)($config['versao'] ?? '4.00');
+        $config['atualizacao'] = (string)($config['atualizacao'] ?? date('Y-m-d H:i:s'));
+
+        $chave = onlyDigits((string)($input['chave'] ?? ''));
+        $protocolo = trim((string)($input['protocolo'] ?? ''));
+        $justificativa = trim((string)($input['justificativa'] ?? ''));
+
+        if (strlen($chave) !== 44) {
+            throw new RuntimeException('Chave de acesso da NF-e invalida (esperados 44 digitos).');
+        }
+        if ($protocolo === '') {
+            throw new RuntimeException('Protocolo de autorizacao da NF-e obrigatorio para cancelamento.');
+        }
+        $justLen = mb_strlen($justificativa, 'UTF-8');
+        if ($justLen < 15 || $justLen > 255) {
+            throw new RuntimeException('A justificativa do cancelamento deve ter entre 15 e 255 caracteres.');
+        }
+
+        $pfxRaw = base64_decode((string)($input['cert_pfx_base64'] ?? ''), true);
+        if ($pfxRaw === false || $pfxRaw === '') {
+            throw new RuntimeException('Certificado digital A1 (.pfx) ausente ou invalido.');
+        }
+
+        $cert = Certificate::readPfx($pfxRaw, (string)($input['cert_password'] ?? ''));
+        $tools = new Tools(json_encode($config, JSON_THROW_ON_ERROR), $cert);
+        $tools->model('55');
+
+        $respSefaz = $tools->sefazCancela($chave, $justificativa, $protocolo);
+        $std = (new Standardize($respSefaz))->toStd();
+        $cStatLote = (int)($std->cStat ?? 0);
+
+        if ($cStatLote !== 128) {
+            respond([
+                'ok' => false,
+                'cstat' => (string)$cStatLote,
+                'motivo' => (string)($std->xMotivo ?? 'Lote de evento de cancelamento nao processado pela SEFAZ'),
+            ], 1);
+        }
+
+        $infEvento = $std->retEvento->infEvento ?? null;
+        $cStatEvento = (int)($infEvento->cStat ?? 0);
+        $motivoEvento = (string)($infEvento->xMotivo ?? 'Evento de cancelamento rejeitado pela SEFAZ');
+
+        // 135 = Evento registrado e vinculado a NF-e, 136 = registrado sem vinculo, 155 = homologado fora de prazo
+        if (!in_array($cStatEvento, [135, 136, 155], true)) {
+            respond([
+                'ok' => false,
+                'cstat' => (string)$cStatEvento,
+                'motivo' => $motivoEvento,
+            ], 1);
+        }
+
+        $xmlCancelamento = Complements::toAuthorize($tools->lastRequest, $respSefaz);
+
+        respond([
+            'ok' => true,
+            'cstat' => (string)$cStatEvento,
+            'motivo' => $motivoEvento,
+            'protocolo_cancelamento' => (string)($infEvento->nProt ?? ''),
+            'xml_cancelamento' => $xmlCancelamento,
+        ]);
+    }
+
     if ($action === 'emitir') {
         $config = $input['config'] ?? [];
         $config['schemes'] = resolveScheme((string)($config['schemes'] ?? ''));

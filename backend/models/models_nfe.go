@@ -86,7 +86,7 @@ type FiscalInvoice struct {
 	NaturezaOperacao string  `gorm:"size:120" json:"natureza_operacao"`
 	ChaveAcesso      string  `gorm:"size:60;index" json:"chave_acesso"`
 	Protocolo        string  `gorm:"size:60" json:"protocolo"`
-	Status           string  `gorm:"size:30;index" json:"status"` // authorized, rejected, error
+	Status           string  `gorm:"size:30;index" json:"status"` // authorized, cancelled, rejected, error
 	CStat            string  `gorm:"size:10" json:"cstat"`
 	Motivo           string  `gorm:"type:text" json:"motivo"`
 	DestNome         string  `gorm:"size:160" json:"dest_nome"`
@@ -94,13 +94,20 @@ type FiscalInvoice struct {
 	DestUF           string  `gorm:"size:2" json:"dest_uf"`
 	ValorTotal       float64 `gorm:"default:0" json:"valor_total"`
 
+	// Dados de cancelamento (evento 110111)
+	CancelProtocolo     string     `gorm:"size:60" json:"cancel_protocolo,omitempty"`
+	CancelJustificativa string     `gorm:"type:text" json:"cancel_justificativa,omitempty"`
+	CancelledAt         *time.Time `json:"cancelled_at,omitempty"`
+
 	// Snapshot sanitizado da requisicao e artefatos fiscais (omitidos na listagem)
 	PayloadJSON    string `gorm:"type:text" json:"-"`
 	AuthorizedXML  string `gorm:"type:text" json:"-"`
 	DanfePDFBase64 string `gorm:"type:text" json:"-"`
+	CancelEventXML string `gorm:"type:text" json:"-"`
 
-	HasXML bool `gorm:"-" json:"has_xml"`
-	HasPDF bool `gorm:"-" json:"has_pdf"`
+	HasXML       bool `gorm:"-" json:"has_xml"`
+	HasPDF       bool `gorm:"-" json:"has_pdf"`
+	HasCancelXML bool `gorm:"-" json:"has_cancel_xml"`
 
 	IssuedAt  *time.Time `json:"issued_at,omitempty"`
 	CreatedAt time.Time  `json:"created_at"`
@@ -220,6 +227,11 @@ type ProductFiscalUpdateInput struct {
 	FiscalCSOSN         *string  `json:"fiscal_csosn,omitempty"`
 	FiscalNetWeightKG   *float64 `json:"fiscal_net_weight_kg,omitempty"`
 	FiscalGrossWeightKG *float64 `json:"fiscal_gross_weight_kg,omitempty"`
+}
+
+// CancelNFeInput is the payload for POST /api/admin/nfe/invoices/:id/cancel.
+type CancelNFeInput struct {
+	Justificativa string `json:"justificativa" binding:"required"`
 }
 
 type EmitNFePagamento struct {

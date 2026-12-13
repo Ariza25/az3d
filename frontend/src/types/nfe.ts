@@ -155,18 +155,29 @@ export interface FiscalInvoice {
   natureza_operacao: string;
   chave_acesso: string;
   protocolo: string;
-  status: 'authorized' | 'rejected' | 'error' | string;
+  status: 'authorized' | 'cancelled' | 'rejected' | 'error' | string;
   cstat: string;
   motivo: string;
   dest_nome: string;
   dest_cpf_cnpj: string;
   dest_uf: string;
   valor_total: number;
+  cancel_protocolo?: string;
+  cancel_justificativa?: string;
+  cancelled_at?: string;
   has_xml: boolean;
   has_pdf: boolean;
+  has_cancel_xml?: boolean;
   issued_at?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface ListNFeInvoicesFilters {
+  month?: string; // "YYYY-MM" ou "all"
+  status?: string;
+  ambiente?: string;
+  q?: string;
 }
 
 export interface CEPLookupResult {

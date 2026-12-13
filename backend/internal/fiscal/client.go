@@ -26,6 +26,7 @@ type Runner interface {
 	Health(ctx context.Context) (*HealthResult, error)
 	Preview(ctx context.Context, req PreviewRequest) (*PreviewResult, error)
 	Emit(ctx context.Context, req EmitRequest) (*EmitResult, error)
+	Cancel(ctx context.Context, req CancelRequest) (*CancelResult, error)
 	RenderDANFE(ctx context.Context, xmlAutorizado string, logoBase64 string) ([]byte, error)
 }
 
@@ -193,6 +194,24 @@ type EmitResult struct {
 	Erro          string `json:"erro"`
 }
 
+type CancelRequest struct {
+	Config        SPEDConfig `json:"config"`
+	CertPFXBase64 string     `json:"cert_pfx_base64"`
+	CertPassword  string     `json:"cert_password"`
+	Chave         string     `json:"chave"`
+	Protocolo     string     `json:"protocolo"`
+	Justificativa string     `json:"justificativa"`
+}
+
+type CancelResult struct {
+	OK                    bool   `json:"ok"`
+	CStat                 string `json:"cstat"`
+	Motivo                string `json:"motivo"`
+	ProtocoloCancelamento string `json:"protocolo_cancelamento"`
+	XMLCancelamento       string `json:"xml_cancelamento"`
+	Erro                  string `json:"erro"`
+}
+
 type danfeRequest struct {
 	XMLAutorizado string `json:"xml_autorizado"`
 	LogoBase64    string `json:"logo_base64,omitempty"`
@@ -312,6 +331,39 @@ func (c *CLIClient) Emit(ctx context.Context, req EmitRequest) (*EmitResult, err
 	}
 
 	return nil, fmt.Errorf("resposta vazia ou invalida do motor fiscal")
+}
+
+// Cancel invokes cli.php cancelar to send an NF-e cancellation event (110111) to SEFAZ.
+func (c *CLIClient) Cancel(ctx context.Context, req CancelRequest) (*CancelResult, error) {
+	rawOut, stderr, runErr := c.execJSON(ctx, "cancelar", req)
+
+	var res CancelResult
+	if len(bytes.TrimSpace(rawOut)) > 0 {
+		if err := json.Unmarshal(rawOut, &res); err == nil {
+			if res.OK {
+				return &res, nil
+			}
+			if res.CStat != "" {
+				return &res, nil
+			}
+			if res.Erro != "" {
+				return &res, fmt.Errorf("%s", res.Erro)
+			}
+		}
+	}
+
+	if runErr != nil {
+		if errors.Is(runErr, exec.ErrNotFound) {
+			return nil, fmt.Errorf("motor fiscal PHP ('%s') nao encontrado no ambiente; execute via Docker ou instale PHP CLI + Composer em backend/fiscal", c.PHPBin)
+		}
+		detail := strings.TrimSpace(stderr)
+		if detail != "" {
+			return nil, fmt.Errorf("falha ao executar cancelamento no motor fiscal: %w (%s)", runErr, detail)
+		}
+		return nil, fmt.Errorf("falha ao executar cancelamento no motor fiscal: %w", runErr)
+	}
+
+	return nil, fmt.Errorf("resposta vazia ou invalida do motor fiscal no cancelamento")
 }
 
 // RenderDANFE renders a DANFE PDF from an already authorized <nfeProc> XML.

@@ -2,6 +2,7 @@ import {
   CEPLookupResult,
   EmitNFeInput,
   FiscalInvoice,
+  ListNFeInvoicesFilters,
   NFeHealthStatus,
   NFePreviewResponse,
   Product,
@@ -95,11 +96,47 @@ export const nfeApi = {
     return readJsonResponse(res, 'Erro ao consultar CEP');
   },
 
-  listNFeInvoices: async (tenantId?: number): Promise<FiscalInvoice[]> => {
-    const res = await fetch(`${NFE_BASE}/invoices`, {
+  listNFeInvoices: async (
+    tenantId?: number,
+    filters?: ListNFeInvoicesFilters,
+  ): Promise<FiscalInvoice[]> => {
+    const params = new URLSearchParams();
+    if (filters?.month && filters.month !== 'all') params.set('month', filters.month);
+    if (filters?.status && filters.status !== 'all') params.set('status', filters.status);
+    if (filters?.ambiente && filters.ambiente !== 'all') params.set('ambiente', filters.ambiente);
+    if (filters?.q && filters.q.trim()) params.set('q', filters.q.trim());
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`${NFE_BASE}/invoices${qs}`, {
       headers: getAdminHeaders(tenantId),
     });
     return readJsonResponse(res, 'Erro ao listar notas fiscais emitidas');
+  },
+
+  cancelNFe: async (
+    invoiceId: number,
+    justificativa: string,
+    tenantId?: number,
+  ): Promise<FiscalInvoice> => {
+    const res = await fetch(`${NFE_BASE}/invoices/${invoiceId}/cancel`, {
+      method: 'POST',
+      headers: getAdminHeaders(tenantId),
+      body: JSON.stringify({ justificativa }),
+    });
+    return readJsonResponse(res, 'Erro ao cancelar NF-e na SEFAZ');
+  },
+
+  downloadNFeCancelXML: async (
+    invoiceId: number,
+    chaveAcesso?: string,
+    tenantId?: number,
+  ): Promise<{ filename: string }> => {
+    const res = await fetch(`${NFE_BASE}/invoices/${invoiceId}/cancel-xml`, {
+      headers: getAdminHeaders(tenantId),
+    });
+    const fallback = chaveAcesso
+      ? `${chaveAcesso}-canc-nfe.xml`
+      : `nfe-${invoiceId}-cancelamento.xml`;
+    return handleBinaryDownload(res, fallback, 'Erro ao baixar XML de cancelamento', false);
   },
 
   previewNFe: async (
