@@ -890,8 +890,8 @@ func TestSanitizeShopeeListing_PreservesBRTaxPreOrderExtendedDescAndSummaryStock
 	if !ok || tax["ncm"] != "39269090" || tax["csosn"] != "400" {
 		t.Fatalf("expected BR tax_info preserved, got: %#v", sanitized["tax_info"])
 	}
-	if _, hasEmpty := tax["cest"]; hasEmpty {
-		t.Fatalf("empty tax_info fields should be stripped, got: %#v", tax)
+	if tax["cest"] != "00" {
+		t.Fatalf("expected empty cest to default to '00' when NCM is set, got: %#v", tax)
 	}
 	if preOrder, ok := sanitized["pre_order"].(map[string]any); !ok || preOrder["days_to_ship"] != 2 {
 		t.Fatalf("expected pre_order preserved, got: %#v", sanitized["pre_order"])

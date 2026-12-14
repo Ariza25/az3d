@@ -203,6 +203,11 @@ func SanitizeListing(raw map[string]any) (sanitized map[string]any, meta map[str
 			}
 		}
 		if len(cleanTax) > 0 {
+			// Shopee BR add_item rejects tax_info with NCM when cest is omitted (tax.br.cest.mandatory);
+			// "00" is the standard Shopee BR sentinel when CEST does not apply.
+			if strings.TrimSpace(asString(cleanTax["ncm"])) != "" && strings.TrimSpace(asString(cleanTax["cest"])) == "" {
+				cleanTax["cest"] = "00"
+			}
 			sanitized["tax_info"] = cleanTax
 		}
 	}
@@ -387,6 +392,13 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 			continue
 		}
 		payload[k] = v
+	}
+
+	// Ensure Shopee BR tax_info always includes cest ("00" fallback) when NCM is present.
+	if taxMap, ok := payload["tax_info"].(map[string]any); ok && len(taxMap) > 0 {
+		if strings.TrimSpace(asString(taxMap["ncm"])) != "" && strings.TrimSpace(asString(taxMap["cest"])) == "" {
+			taxMap["cest"] = "00"
+		}
 	}
 
 	return payload, description
