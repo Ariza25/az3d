@@ -43,7 +43,7 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   postSale,
 }) => {
   const [reviewFilter, setReviewFilter] = useState<'all' | 'with_text' | 'low_rating'>('all');
-  const [channelFilter, setChannelFilter] = useState<'all' | 'mercadolivre' | 'shopee'>('all');
+  const [channelFilter, setChannelFilter] = useState<'all' | 'mercadolivre' | 'shopee' | 'amazon'>('all');
 
   const openClaims = postSale?.open_claims_count || 0;
   const recentClaims = postSale?.recent_claims_count || 0;
@@ -56,7 +56,9 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
   const allReviews = postSale?.recent_reviews || [];
   const mlCount = useMemo(() => allReviews.filter((r) => r.channel === 'mercadolivre').length, [allReviews]);
   const shopeeCount = useMemo(() => allReviews.filter((r) => r.channel === 'shopee').length, [allReviews]);
-  const hasMultipleChannels = mlCount > 0 && shopeeCount > 0;
+  const amazonCount = useMemo(() => allReviews.filter((r) => r.channel === 'amazon').length, [allReviews]);
+  const activeChannelKinds = [mlCount > 0, shopeeCount > 0, amazonCount > 0].filter(Boolean).length;
+  const hasMultipleChannels = activeChannelKinds > 1;
 
   const channelScopedReviews = useMemo(() => {
     if (channelFilter === 'all') return allReviews;
@@ -370,10 +372,11 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
               <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filtrar por canal">
                 {(
                   [
-                    { id: 'all', label: `Todos os canais (${allReviews.length})` },
-                    { id: 'mercadolivre', label: `Mercado Livre (${mlCount})` },
-                    { id: 'shopee', label: `Shopee (${shopeeCount})` },
-                  ] as const
+                    { id: 'all' as const, label: `Todos os canais (${allReviews.length})` },
+                    ...(mlCount > 0 ? [{ id: 'mercadolivre' as const, label: `Mercado Livre (${mlCount})` }] : []),
+                    ...(shopeeCount > 0 ? [{ id: 'shopee' as const, label: `Shopee (${shopeeCount})` }] : []),
+                    ...(amazonCount > 0 ? [{ id: 'amazon' as const, label: `Amazon (${amazonCount})` }] : []),
+                  ]
                 ).map((ch) => {
                   const active = channelFilter === ch.id;
                   return (
@@ -431,6 +434,11 @@ export const PostSaleAndReviewsSection: React.FC<PostSaleAndReviewsSectionProps>
                         {rev.channel === 'mercadolivre' && (
                           <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-extrabold text-amber-900 dark:bg-amber-500/20 dark:text-amber-300">
                             ML
+                          </span>
+                        )}
+                        {rev.channel === 'amazon' && (
+                          <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-extrabold text-sky-900 dark:bg-sky-500/20 dark:text-sky-300">
+                            Amazon
                           </span>
                         )}
                       </div>

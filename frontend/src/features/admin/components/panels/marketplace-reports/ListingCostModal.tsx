@@ -33,13 +33,13 @@ import { channelLabel } from './consolidateReports';
 
 interface ListingCostModalProps {
   item: HubListingMetric | null;
-  marketplace: 'mercadolivre' | 'shopee';
+  marketplace: 'mercadolivre' | 'shopee' | 'amazon';
   tenantId?: number;
   currency?: string;
   onClose: () => void;
   onSaved: (payload: {
     itemId: string;
-    marketplace: 'mercadolivre' | 'shopee';
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon';
     unitCost: number;
     result: PrintingPricingResult;
   }) => void;
@@ -286,7 +286,7 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
       unitNetAfterChannel = item.estimated_unit_net || 0;
       unitBasis = 'tarifa oficial estimada';
     } else if (unitGross > 0) {
-      const estFeeRate = marketplace === 'shopee' ? 0.2 : 0.16;
+      const estFeeRate = marketplace === 'shopee' ? 0.2 : marketplace === 'amazon' ? 0.15 : 0.16;
       unitNetAfterChannel = Math.max(0, unitGross * (1 - estFeeRate));
       unitBasis = 'estimativa de repasse';
     }
@@ -479,7 +479,9 @@ export const ListingCostModal: React.FC<ListingCostModalProps> = ({
                   className={`inline-flex rounded-md px-2 py-0.5 text-[10px] font-extrabold uppercase ${
                     marketplace === 'mercadolivre'
                       ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
-                      : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
+                      : marketplace === 'amazon'
+                        ? 'bg-sky-100 text-sky-900 dark:bg-sky-500/20 dark:text-sky-200'
+                        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
                   }`}
                 >
                   {channelLabel(marketplace)}

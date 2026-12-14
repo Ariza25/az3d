@@ -1,12 +1,12 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, RefreshCw, Save, ShieldCheck, Store, Unplug } from 'lucide-react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
+import { CheckCircle2, ExternalLink, Eye, EyeOff, KeyRound, RefreshCw, Save, ShieldCheck, Store, Unplug } from 'lucide-react';
 import { ExternalMarketplaceOrder, MarketplaceAccount, MarketplaceProductMapping, Product, TenantMarketplaceSettings } from '../../../../types';
 import { api } from '../../../../services/api';
 import { getAppPathname, withBasePath } from '../../../../shared/basePath';
 import { getMarketplaceVariantColor, getMarketplaceFamilyTitle } from '../../../../shared/storePresentation';
 import { ShopeeAutoBoostCard } from './ShopeeAutoBoostCard';
 
-type ConnectionProvider = 'mercadolivre' | 'shopee';
+type ConnectionProvider = 'mercadolivre' | 'shopee' | 'amazon';
 
 const PROVIDER_META: Record<
   ConnectionProvider,
@@ -47,6 +47,18 @@ const PROVIDER_META: Record<
     noteCodeCls: 'text-orange-900 dark:text-orange-300',
     linkIconCls: 'text-orange-600 hover:text-orange-500 dark:text-orange-400 dark:hover:text-orange-300',
   },
+  amazon: {
+    label: 'Amazon',
+    defaultMarketplace: 'A2Q3Y263D00KWC',
+    idLabel: 'SELLER ID',
+    cardCls: 'border-sky-300/80 bg-sky-50/70 dark:border-sky-500/30 dark:bg-sky-500/10',
+    iconCls: 'text-sky-700 dark:text-sky-300',
+    btnPrimaryCls: 'bg-sky-700 text-white hover:bg-sky-800 dark:bg-sky-400 dark:text-chumbo-950 dark:hover:bg-sky-300',
+    btnAlertCls: 'bg-sky-700 text-white hover:bg-sky-800 dark:bg-sky-400 dark:text-chumbo-950 dark:hover:bg-sky-300',
+    noteBorderCls: 'border-sky-200/70 dark:border-sky-500/20',
+    noteCodeCls: 'text-sky-900 dark:text-sky-300',
+    linkIconCls: 'text-sky-700 hover:text-sky-500 dark:text-sky-300 dark:hover:text-sky-200',
+  },
 };
 
 const defaultAccountFor = (provider: ConnectionProvider): Partial<MarketplaceAccount> => ({
@@ -75,9 +87,15 @@ const defaultSettings: TenantMarketplaceSettings = {
 const currencyBRL = (value: number) => new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(value || 0);
 const redirectUri = () => new URL(withBasePath('/admin/marketplaces/callback'), window.location.origin).toString();
 
+const parseProviderParam = (raw: string | null): ConnectionProvider => {
+  if (raw === 'shopee') return 'shopee';
+  if (raw === 'amazon') return 'amazon';
+  return 'mercadolivre';
+};
+
 const initialProviderFromURL = (): ConnectionProvider => {
   const params = new URLSearchParams(window.location.search);
-  return params.get('provider') === 'shopee' ? 'shopee' : 'mercadolivre';
+  return parseProviderParam(params.get('provider'));
 };
 
 interface Props {
@@ -97,14 +115,23 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
   onProductsImported,
   onMessage,
 }) => {
+  const uid = useId();
   const [provider, setProvider] = useState<ConnectionProvider>(initialProviderFromURL);
   const [accountsByProvider, setAccountsByProvider] = useState<Record<ConnectionProvider, Partial<MarketplaceAccount>>>({
     mercadolivre: defaultAccountFor('mercadolivre'),
     shopee: defaultAccountFor('shopee'),
+    amazon: defaultAccountFor('amazon'),
   });
   const [settings, setSettings] = useState<TenantMarketplaceSettings>(defaultSettings);
   const [orders, setOrders] = useState<ExternalMarketplaceOrder[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [orderSyncDays, setOrderSyncDays] = useState<number>(30);
+
+  // Amazon Self-Authorized LWA form state (refresh token is never returned by API)
+  const [amazonSellerId, setAmazonSellerId] = useState('');
+  const [amazonMarketplaceId, setAmazonMarketplaceId] = useState('A2Q3Y263D00KWC');
+  const [amazonRefreshToken, setAmazonRefreshToken] = useState('');
+  const [showAmazonToken, setShowAmazonToken] = useState(false);
 
   const meta = PROVIDER_META[provider];
   const account = accountsByProvider[provider] || defaultAccountFor(provider);
@@ -119,6 +146,10 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
       api.getExternalMarketplaceOrders(tenantId, targetProvider).catch(() => []),
       api.getProductMappings(tenantId).catch(() => mappings),
     ]);
+    const amazonAcc = {
+      ...defaultAccountFor('amazon'),
+      ...(accounts.find((item) => item.provider === 'amazon') || {}),
+    };
     setAccountsByProvider({
       mercadolivre: {
         ...defaultAccountFor('mercadolivre'),
@@ -128,7 +159,12 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
         ...defaultAccountFor('shopee'),
         ...(accounts.find((item) => item.provider === 'shopee') || {}),
       },
+      amazon: amazonAcc,
     });
+    if (amazonAcc.seller_id) setAmazonSellerId(amazonAcc.seller_id);
+    if (amazonAcc.marketplace && amazonAcc.marketplace !== 'BR') {
+      setAmazonMarketplaceId(amazonAcc.marketplace);
+    }
     setSettings(nextSettings);
     setOrders(nextOrders);
     onMappingsChanged(nextMappings);
@@ -143,9 +179,10 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
   // Handle server-side OAuth redirect status (?marketplace_oauth=connected|denied|error&provider=shopee|mercadolivre)
   useEffect(() => {
     if (!tenantId) return;
+    // Handle server-side OAuth redirect status (?marketplace_oauth=connected|denied|error&provider=shopee|mercadolivre|amazon)
     const params = new URLSearchParams(window.location.search);
     const oauthResult = params.get('marketplace_oauth');
-    const returnedProvider: ConnectionProvider = params.get('provider') === 'shopee' ? 'shopee' : 'mercadolivre';
+    const returnedProvider: ConnectionProvider = parseProviderParam(params.get('provider'));
     if (oauthResult) {
       const label = PROVIDER_META[returnedProvider].label;
       if (returnedProvider !== provider) setProvider(returnedProvider);
@@ -166,14 +203,30 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
 
     // Legacy client-side callback support (/admin/marketplaces/callback?code=...)
     if (!getAppPathname().startsWith('/admin/marketplaces/callback')) return;
-    const code = params.get('code') || '';
+    const code = params.get('spapi_oauth_code') || params.get('code') || '';
     const state = params.get('state') || '';
     const shopId = params.get('shop_id') || '';
-    const target: ConnectionProvider = shopId || params.get('provider') === 'shopee' ? 'shopee' : 'mercadolivre';
+    const sellingPartnerId = params.get('selling_partner_id') || params.get('seller_id') || '';
+    const target: ConnectionProvider =
+      params.get('spapi_oauth_code') || params.get('provider') === 'amazon'
+        ? 'amazon'
+        : shopId || params.get('provider') === 'shopee'
+          ? 'shopee'
+          : 'mercadolivre';
     if (!code) return;
     setBusy('oauth');
     api
-      .completeMarketplaceOAuth({ provider: target, code, state, shop_id: shopId || undefined, redirect_uri: redirectUri() }, tenantId)
+      .completeMarketplaceOAuth(
+        {
+          provider: target,
+          code,
+          state,
+          shop_id: shopId || undefined,
+          seller_id: sellingPartnerId || undefined,
+          redirect_uri: redirectUri(),
+        },
+        tenantId
+      )
       .then(() => loadData(target))
       .then(() => onMessage({ type: 'success', text: `${PROVIDER_META[target].label} conectado com sucesso.` }))
       .then(() => window.history.replaceState({}, '', withBasePath(`/admin?section=marketplaces&provider=${target}`)))
@@ -196,6 +249,8 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
         {
           provider,
           account_name: account.account_name || meta.label,
+          seller_id: account.seller_id || undefined,
+          shop_id: account.shop_id || undefined,
           marketplace: account.marketplace || meta.defaultMarketplace,
           is_active: Boolean(account.is_active),
           sync_catalog: Boolean(account.sync_catalog),
@@ -265,6 +320,68 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
     }
   };
 
+  const connectAmazonSelfAuth = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!tenantId) return;
+    const cleanSeller = amazonSellerId.trim();
+    const cleanToken = amazonRefreshToken.trim();
+    const cleanMp = amazonMarketplaceId.trim() || 'A2Q3Y263D00KWC';
+    if (!cleanSeller) {
+      onMessage({ type: 'error', text: 'Informe o Seller ID (Código do Comerciante) da sua conta Amazon.' });
+      return;
+    }
+    if (!cleanToken && !account.is_connected) {
+      onMessage({ type: 'error', text: 'Informe o LWA Refresh Token gerado no botão Autorizar do seu app privado.' });
+      return;
+    }
+    setBusy('amazon_lwa');
+    try {
+      const saved = await api.saveMarketplaceAccount(
+        {
+          provider: 'amazon',
+          account_name: account.account_name || 'Amazon Seller',
+          seller_id: cleanSeller,
+          marketplace: cleanMp,
+          refresh_token: cleanToken || undefined,
+          is_active: true,
+          sync_catalog: Boolean(account.sync_catalog ?? true),
+          sync_orders: Boolean(account.sync_orders ?? true),
+          sync_stock: Boolean(account.sync_stock ?? true),
+        },
+        tenantId
+      );
+      setCurrentAccount(() => saved);
+      setAmazonRefreshToken('');
+      setShowAmazonToken(false);
+      await loadData('amazon');
+      onMessage({
+        type: 'success',
+        text: cleanToken
+          ? 'Amazon Seller conectada via LWA Self-Authorized! Já é possível sincronizar pedidos, catálogo e relatórios.'
+          : 'Identificadores da Amazon atualizados com sucesso.',
+      });
+    } catch (error: any) {
+      onMessage({ type: 'error', text: error.message || 'Erro ao conectar conta Amazon via LWA.' });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const testConnection = async () => {
+    if (!tenantId) return;
+    setBusy('test');
+    try {
+      const res = await api.testMarketplaceConnection(provider, tenantId);
+      setCurrentAccount(() => res.account);
+      onMessage({ type: 'success', text: res.message || `Conexão com ${meta.label} validada!` });
+    } catch (error: any) {
+      onMessage({ type: 'error', text: error.message || `Falha ao testar conexão com ${meta.label}.` });
+      await loadData(provider);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const runSync = async (kind: 'catalog' | 'orders') => {
     if (!tenantId) return;
     setBusy(kind);
@@ -272,12 +389,12 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
       const result =
         kind === 'catalog'
           ? await api.syncMarketplaceProducts(provider, tenantId)
-          : await api.syncMarketplaceOrders(provider, 7, tenantId);
+          : await api.syncMarketplaceOrders(provider, orderSyncDays, tenantId);
       await loadData(provider);
       if (kind === 'catalog') onProductsImported?.();
       const firstRes = result.results[0];
       const isExpired = firstRes?.status === 'token_expired' || (firstRes as any)?.requires_reconnect;
-      if (isExpired) {
+      if (isExpired && provider !== 'amazon') {
         onMessage({
           type: 'error',
           text: `${firstRes?.message || 'Token expirado'}. Redirecionando para reconectar ao ${meta.label}...`,
@@ -310,8 +427,8 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
   return (
     <div className="space-y-5">
       {/* Provider Switcher */}
-      <div className="flex flex-wrap items-center gap-2">
-        {(['mercadolivre', 'shopee'] as const).map((p) => {
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Selecionar marketplace para conexão">
+        {(['mercadolivre', 'shopee', 'amazon'] as const).map((p) => {
           const pAcc = accountsByProvider[p];
           const pConnected = Boolean(pAcc?.is_connected && pAcc?.sync_status !== 'token_expired');
           const active = provider === p;
@@ -377,25 +494,42 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {account.is_connected && (
-              <button
-                onClick={disconnect}
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-white px-3.5 py-2 text-xs font-bold text-rose-700 shadow-sm transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50"
-                title="Desconecta a conta e limpa as credenciais salvas"
-              >
-                <Unplug className="h-3.5 w-3.5" />
-                Desconectar conta
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={testConnection}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-800 shadow-sm transition-colors hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-900/50"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  {busy === 'test' ? 'Testando...' : 'Testar conexão'}
+                </button>
+                <button
+                  type="button"
+                  onClick={disconnect}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-white px-3.5 py-2 text-xs font-bold text-rose-700 shadow-sm transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-900/50"
+                  title="Desconecta a conta e limpa as credenciais salvas"
+                >
+                  <Unplug className="h-3.5 w-3.5" aria-hidden="true" />
+                  Desconectar conta
+                </button>
+              </>
             )}
             <button
+              type="button"
               onClick={connect}
               disabled={busy !== null}
               className={`inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-bold shadow disabled:opacity-50 ${
                 isTokenExpiredOrMissing ? meta.btnAlertCls : meta.btnPrimaryCls
               }`}
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${busy === 'oauth' ? 'animate-spin' : ''}`} />
-              {account.is_connected && account.sync_status !== 'token_expired' ? 'Reconectar conta' : 'Conectar conta agora'}
+              <RefreshCw className={`h-3.5 w-3.5 ${busy === 'oauth' ? 'animate-spin' : ''}`} aria-hidden="true" />
+              {provider === 'amazon'
+                ? 'Autorizar via OAuth'
+                : account.is_connected && account.sync_status !== 'token_expired'
+                  ? 'Reconectar conta'
+                  : 'Conectar conta agora'}
             </button>
           </div>
         </div>
@@ -433,6 +567,136 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
           </div>
         )}
       </section>
+
+      {provider === 'amazon' && (
+        <form
+          method="post"
+          onSubmit={connectAmazonSelfAuth}
+          aria-labelledby={`${uid}-amz-lwa-heading`}
+          className="rounded-2xl border border-sky-200 bg-white p-5 shadow-sm dark:border-sky-500/30 dark:bg-chumbo-950/60"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h4 id={`${uid}-amz-lwa-heading`} className="flex items-center gap-2 font-bold text-slate-900 dark:text-white">
+                <KeyRound className="h-4 w-4 text-sky-700 dark:text-sky-400" aria-hidden="true" />
+                <span>Conexão Self-Authorized SP-API (App Privado Amazon Brasil)</span>
+              </h4>
+              <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                Recomendado para loja própria: no Developer Console da Seller Central, crie seu aplicativo privado em rascunho,
+                clique em <strong>Autorizar</strong> e cole abaixo o <strong>Seller ID</strong> e o{' '}
+                <strong>LWA Refresh Token</strong>. O token é armazenado criptografado no banco e nunca retorna pela API.
+              </p>
+            </div>
+            <a
+              href="https://sellercentral.amazon.com.br/sellingpartner/developerconsole"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-300 bg-sky-50 px-2.5 py-1.5 text-[11px] font-bold text-sky-800 hover:bg-sky-100 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-300"
+            >
+              <span>Developer Console</span>
+              <ExternalLink className="h-3 w-3" aria-hidden="true" />
+            </a>
+          </div>
+
+          <fieldset className="mt-4 grid gap-4 md:grid-cols-2">
+            <legend className="sr-only">Credenciais Amazon SP-API da loja</legend>
+
+            <div className="space-y-1">
+              <label htmlFor={`${uid}-amz-seller`} className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                Seller ID (Código do Comerciante) <span aria-hidden="true">*</span>
+              </label>
+              <p id={`${uid}-amz-seller-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">
+                Encontre em Seller Central → Configurações → Informações da conta → Token do vendedor.
+              </p>
+              <input
+                id={`${uid}-amz-seller`}
+                name="seller_id"
+                type="text"
+                required
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-describedby={`${uid}-amz-seller-hint`}
+                value={amazonSellerId}
+                onChange={(e) => setAmazonSellerId(e.target.value)}
+                placeholder="Ex.: A1XXXXXXXXXXXX"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={`${uid}-amz-mp`} className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                Marketplace ID (Amazon Brasil)
+              </label>
+              <p id={`${uid}-amz-mp-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">
+                Padrão oficial do Brasil: <code>A2Q3Y263D00KWC</code>.
+              </p>
+              <input
+                id={`${uid}-amz-mp`}
+                name="marketplace"
+                type="text"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                aria-describedby={`${uid}-amz-mp-hint`}
+                value={amazonMarketplaceId}
+                onChange={(e) => setAmazonMarketplaceId(e.target.value)}
+                placeholder="A2Q3Y263D00KWC"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+              />
+            </div>
+
+            <div className="space-y-1 md:col-span-2">
+              <label htmlFor={`${uid}-amz-rtoken`} className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                LWA Refresh Token {!account.is_connected && <span aria-hidden="true">*</span>}
+              </label>
+              <p id={`${uid}-amz-rtoken-hint`} className="text-[11px] text-slate-500 dark:text-slate-400">
+                {account.is_connected
+                  ? 'Deixe em branco para manter o token já salvo ou cole um novo token (começa com Atzr|...) para substituir.'
+                  : 'Token gerado ao clicar em "Autorizar" no seu aplicativo privado (começa com Atzr|...). Certifique-se também de configurar AMAZON_CLIENT_ID e AMAZON_CLIENT_SECRET no servidor.'}
+              </p>
+              <div className="flex gap-2">
+                <input
+                  id={`${uid}-amz-rtoken`}
+                  name="refresh_token"
+                  type={showAmazonToken ? 'text' : 'password'}
+                  required={!account.is_connected}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  aria-describedby={`${uid}-amz-rtoken-hint`}
+                  value={amazonRefreshToken}
+                  onChange={(e) => setAmazonRefreshToken(e.target.value)}
+                  placeholder="Atzr|IwEBIA..."
+                  className="flex-1 rounded-xl border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  aria-pressed={showAmazonToken}
+                  aria-label={showAmazonToken ? 'Ocultar Refresh Token' : 'Mostrar Refresh Token'}
+                  onClick={() => setShowAmazonToken((prev) => !prev)}
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-200"
+                >
+                  {showAmazonToken ? <EyeOff className="h-4 w-4" aria-hidden="true" /> : <Eye className="h-4 w-4" aria-hidden="true" />}
+                  <span>{showAmazonToken ? 'Ocultar' : 'Mostrar'}</span>
+                </button>
+              </div>
+            </div>
+          </fieldset>
+
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <button
+              type="submit"
+              disabled={busy !== null}
+              className="inline-flex items-center gap-2 rounded-xl bg-sky-700 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-sky-800 disabled:opacity-50 dark:bg-sky-400 dark:text-chumbo-950 dark:hover:bg-sky-300"
+            >
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              {busy === 'amazon_lwa' ? 'Validando token LWA...' : 'Salvar & Conectar Amazon'}
+            </button>
+          </div>
+        </form>
+      )}
 
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-950/60">
         <div className="flex items-center justify-between gap-3">
@@ -521,28 +785,46 @@ export const MarketplaceConnectionsPanel: React.FC<Props> = ({
             </span>
           </label>
         </div>
-        <div className="mt-4 flex flex-wrap gap-2">
+        <div className="mt-4 flex flex-wrap items-center gap-2">
           <button
+            type="button"
             onClick={save}
             disabled={busy !== null}
             className="flex items-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-slate-800 disabled:opacity-50 dark:bg-white dark:text-chumbo-950 dark:hover:bg-slate-100"
           >
-            <Save className="h-4 w-4" /> Salvar
+            <Save className="h-4 w-4" aria-hidden="true" /> Salvar
           </button>
           <button
+            type="button"
             onClick={() => runSync('catalog')}
             disabled={busy !== null || !account.is_connected}
             className="flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50 dark:border-chumbo-700 dark:bg-transparent dark:text-white"
           >
-            <RefreshCw className={`h-4 w-4 ${busy === 'catalog' ? 'animate-spin' : ''}`} /> Reconciliar catálogo
+            <RefreshCw className={`h-4 w-4 ${busy === 'catalog' ? 'animate-spin' : ''}`} aria-hidden="true" /> Reconciliar catálogo
           </button>
-          <button
-            onClick={() => runSync('orders')}
-            disabled={busy !== null || !account.is_connected}
-            className="flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50 dark:border-chumbo-700 dark:bg-transparent dark:text-white"
-          >
-            <RefreshCw className={`h-4 w-4 ${busy === 'orders' ? 'animate-spin' : ''}`} /> Reconciliar pedidos
-          </button>
+          <div className="flex items-center gap-1.5">
+            <label htmlFor={`${uid}-sync-days`} className="sr-only">
+              Janela de dias para sincronizar pedidos
+            </label>
+            <select
+              id={`${uid}-sync-days`}
+              value={orderSyncDays}
+              onChange={(e) => setOrderSyncDays(Number(e.target.value))}
+              className="rounded-xl border border-slate-300 bg-white px-2.5 py-2 text-xs font-bold text-slate-700 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+            >
+              <option value={7}>7 dias</option>
+              <option value={30}>30 dias</option>
+              <option value={90}>90 dias</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => runSync('orders')}
+              disabled={busy !== null || !account.is_connected}
+              className="flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-sm hover:bg-slate-50 disabled:opacity-50 dark:border-chumbo-700 dark:bg-transparent dark:text-white"
+            >
+              <RefreshCw className={`h-4 w-4 ${busy === 'orders' ? 'animate-spin' : ''}`} aria-hidden="true" /> Reconciliar pedidos
+            </button>
+          </div>
         </div>
       </section>
 

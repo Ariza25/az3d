@@ -149,7 +149,7 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 		}}
 	}
 
-	// GTIN / EAN -> externally_assigned_product_identifier
+	// GTIN / EAN -> externally_assigned_product_identifier (or GTIN exemption if requested in ExtraFields)
 	if strings.TrimSpace(req.GTIN) != "" {
 		gtin := strings.TrimSpace(req.GTIN)
 		idType := "ean"
@@ -161,6 +161,13 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 		attrs["externally_assigned_product_identifier"] = []map[string]any{{
 			"type":           idType,
 			"value":          gtin,
+			"marketplace_id": marketplaceID,
+		}}
+		delete(attrs, "supplier_declared_has_product_identifier_exemption")
+	} else if exempt, ok := req.ExtraFields["gtin_exemption"].(bool); ok && exempt {
+		delete(attrs, "externally_assigned_product_identifier")
+		attrs["supplier_declared_has_product_identifier_exemption"] = []map[string]any{{
+			"value":          true,
 			"marketplace_id": marketplaceID,
 		}}
 	}
@@ -192,25 +199,115 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 	}
 
 	// Generic attribute overrides (e.g. brand, manufacturer, model_number, color, bullet_point).
+	bulletEntries := make([]map[string]any, 0)
 	for _, a := range req.Attributes {
 		key := strings.TrimSpace(a.ID)
 		val := firstNonEmpty(a.ValueName, a.ValueID)
 		if key == "" || val == "" {
 			continue
 		}
+		if key == "bullet_point" {
+			for _, line := range strings.Split(val, "\n") {
+				cleanLine := strings.TrimSpace(line)
+				if cleanLine == "" {
+					continue
+				}
+				bulletEntries = append(bulletEntries, map[string]any{
+					"value":          cleanLine,
+					"language_tag":   "pt_BR",
+					"marketplace_id": marketplaceID,
+				})
+			}
+			continue
+		}
 		entry := map[string]any{
 			"value":          val,
 			"marketplace_id": marketplaceID,
 		}
-		if key == "brand" || key == "bullet_point" || key == "color" || key == "item_name" || key == "product_description" {
+		if key == "brand" || key == "color" || key == "item_name" || key == "product_description" || key == "manufacturer" {
 			entry["language_tag"] = "pt_BR"
 		}
 		attrs[key] = []map[string]any{entry}
 	}
+	if len(bulletEntries) > 0 {
+		attrs["bullet_point"] = bulletEntries
+	}
 
-	// Merge ExtraFields (if extra_fields.attributes is a map, merge keys into attrs; others merge top-level).
+	// Merge ExtraFields (structured BR helpers like bullet_points, brand, package dimensions/weight,
+	// or explicit extra_fields.attributes map).
 	for k, v := range req.ExtraFields {
-		if k == "attributes" {
+		switch k {
+		case "gtin_exemption":
+			// Handled above with externally_assigned_product_identifier.
+			continue
+		case "brand":
+			if s := strings.TrimSpace(asString(v)); s != "" {
+				attrs["brand"] = []map[string]any{{
+					"value":          s,
+					"language_tag":   "pt_BR",
+					"marketplace_id": marketplaceID,
+				}}
+			}
+			continue
+		case "bullet_points":
+			var lines []string
+			switch typed := v.(type) {
+			case []any:
+				for _, item := range typed {
+					if s := strings.TrimSpace(asString(item)); s != "" {
+						lines = append(lines, s)
+					}
+				}
+			case []string:
+				for _, item := range typed {
+					if s := strings.TrimSpace(item); s != "" {
+						lines = append(lines, s)
+					}
+				}
+			case string:
+				for _, item := range strings.Split(typed, "\n") {
+					if s := strings.TrimSpace(item); s != "" {
+						lines = append(lines, s)
+					}
+				}
+			}
+			if len(lines) > 0 {
+				entries := make([]map[string]any, 0, len(lines))
+				for _, line := range lines {
+					entries = append(entries, map[string]any{
+						"value":          line,
+						"language_tag":   "pt_BR",
+						"marketplace_id": marketplaceID,
+					})
+				}
+				attrs["bullet_point"] = entries
+			}
+			continue
+		case "package_weight_grams":
+			if g, ok := asFloat(v); ok && g > 0 {
+				attrs["item_package_weight"] = []map[string]any{{
+					"unit":           "grams",
+					"value":          g,
+					"marketplace_id": marketplaceID,
+				}}
+			}
+			continue
+		case "package_dimensions_cm":
+			if dm, ok := v.(map[string]any); ok {
+				l, okL := asFloat(dm["length"])
+				w, okW := asFloat(dm["width"])
+				h, okH := asFloat(dm["height"])
+				if okL && okW && okH && l > 0 && w > 0 && h > 0 {
+					attrs["item_package_dimensions"] = []map[string]any{{
+						"length":         map[string]any{"unit": "centimeters", "value": l},
+						"width":          map[string]any{"unit": "centimeters", "value": w},
+						"height":         map[string]any{"unit": "centimeters", "value": h},
+						"marketplace_id": marketplaceID,
+					}}
+				}
+			}
+			continue
+		case "attributes":
 			if extraAttrs, ok := v.(map[string]any); ok {
 				for ak, av := range extraAttrs {
 					attrs[ak] = av
@@ -336,4 +433,22 @@ func asString(v any) string {
 		return s
 	}
 	return ""
+}
+
+func asFloat(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }

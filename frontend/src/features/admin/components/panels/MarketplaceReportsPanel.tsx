@@ -224,14 +224,21 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   const [report, setReport] = useState<HubStoreMetricsReport | null>(null);
   const [channelBreakdown, setChannelBreakdown] = useState<ChannelBreakdownRow[]>([]);
   const [channelSnapshots, setChannelSnapshots] = useState<
-    Record<string, { mercadolivre?: HubStoreMetricsReport; shopee?: HubStoreMetricsReport }>
+    Record<
+      string,
+      {
+        mercadolivre?: HubStoreMetricsReport;
+        shopee?: HubStoreMetricsReport;
+        amazon?: HubStoreMetricsReport;
+      }
+    >
   >({});
   const [busy, setBusy] = useState<'overview' | 'download_pdf' | 'preview_pdf' | null>(null);
   const [activeTab, setActiveTab] = useState<ReportTabId>('overview');
   const tabRefs = useRef<Partial<Record<ReportTabId, HTMLButtonElement | null>>>({});
   const [costModalTarget, setCostModalTarget] = useState<{
     item: HubListingMetric;
-    marketplace: 'mercadolivre' | 'shopee';
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon';
   } | null>(null);
   const [fixedCostsOpen, setFixedCostsOpen] = useState(false);
 
@@ -256,7 +263,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   const handleListingCostSaved = (saved: {
     itemId: string;
-    marketplace: 'mercadolivre' | 'shopee';
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon';
     unitCost: number;
   }) => {
     const bucket = channelSnapshots[filterKey] || {};
@@ -276,7 +283,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     }));
 
     if (marketplace === 'all') {
-      const list = [nextBucket.mercadolivre, nextBucket.shopee].filter(
+      const list = [nextBucket.mercadolivre, nextBucket.shopee, nextBucket.amazon].filter(
         (r): r is HubStoreMetricsReport => Boolean(r),
       );
       if (list.length > 0) {
@@ -304,8 +311,11 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
     const bucket = channelSnapshots[filterKey];
     if (!bucket) return;
     if (nextMp === 'all') {
-      if (bucket.mercadolivre && bucket.shopee) {
-        const merged = consolidateStoreReports([bucket.mercadolivre, bucket.shopee], days);
+      const available = [bucket.mercadolivre, bucket.shopee, bucket.amazon].filter(
+        (r): r is HubStoreMetricsReport => Boolean(r),
+      );
+      if (available.length >= 2) {
+        const merged = consolidateStoreReports(available, days);
         setReport(merged.report);
         setChannelBreakdown(merged.channels);
       }
@@ -571,14 +581,19 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   };
 
   const fetchConsolidatedOverview = async () => {
-    const [mlRes, shRes] = await Promise.allSettled([
+    const [mlRes, shRes, amzRes] = await Promise.allSettled([
       api.getHubStoreMetrics('mercadolivre', days, maxItems, tenantId),
       api.getHubStoreMetrics('shopee', days, maxItems, tenantId),
+      api.getHubStoreMetrics('amazon', days, maxItems, tenantId),
     ]);
 
     const collected: HubStoreMetricsReport[] = [];
     const extraWarnings: string[] = [];
-    const nextBucket: { mercadolivre?: HubStoreMetricsReport; shopee?: HubStoreMetricsReport } = {};
+    const nextBucket: {
+      mercadolivre?: HubStoreMetricsReport;
+      shopee?: HubStoreMetricsReport;
+      amazon?: HubStoreMetricsReport;
+    } = {};
 
     if (mlRes.status === 'fulfilled') {
       collected.push(mlRes.value);
@@ -598,8 +613,17 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       );
     }
 
+    if (amzRes.status === 'fulfilled') {
+      collected.push(amzRes.value);
+      nextBucket.amazon = amzRes.value;
+    } else {
+      extraWarnings.push(
+        `[Amazon] Não foi possível coletar métricas: ${amzRes.reason?.message || 'conta desconectada ou indisponível.'}`,
+      );
+    }
+
     if (collected.length === 0) {
-      throw new Error('Não foi possível coletar métricas de nenhum marketplace (Mercado Livre e Shopee falharam).');
+      throw new Error('Não foi possível coletar métricas de nenhum marketplace (Mercado Livre, Shopee e Amazon falharam).');
     }
 
     setChannelSnapshots((prev) => ({
@@ -639,7 +663,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         }));
         onMessage({
           type: 'success',
-          text: `Diagnóstico ${marketplace === 'mercadolivre' ? 'Mercado Livre' : 'Shopee'} atualizado (${data.catalog.analyzed_items} anúncios analisados).`,
+          text: `Diagnóstico ${channelLabel(marketplace)} atualizado (${data.catalog.analyzed_items} anúncios analisados).`,
         });
       }
     } catch (err: any) {
@@ -689,7 +713,22 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       ? 'Canais'
       : report?.marketplace === 'shopee'
         ? 'Shopee'
-        : 'ML';
+        : report?.marketplace === 'amazon'
+          ? 'Amazon'
+          : 'ML';
+
+  const resolveListingChannel = (item: HubListingMetric): 'mercadolivre' | 'shopee' | 'amazon' => {
+    const mp = item.marketplace || (report?.marketplace !== 'all' ? report?.marketplace : undefined);
+    if (mp === 'shopee' || mp === 'amazon') return mp;
+    return 'mercadolivre';
+  };
+
+  const channelBadgeCls = (mp?: string) =>
+    mp === 'mercadolivre'
+      ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
+      : mp === 'amazon'
+        ? 'bg-sky-100 text-sky-900 dark:bg-sky-500/20 dark:text-sky-200'
+        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200';
 
   return (
     <div className="space-y-6">
@@ -714,6 +753,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
               [
                 { id: 'mercadolivre', label: 'Mercado Livre' },
                 { id: 'shopee', label: 'Shopee' },
+                { id: 'amazon', label: 'Amazon' },
                 { id: 'all', label: 'Todos' },
               ] as const
             ).map((mp) => (
@@ -1211,17 +1251,18 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-chumbo-800">
                         {channelBreakdown.map((ch) => {
-                          const isML = ch.marketplace === 'mercadolivre';
+                          const barCls =
+                            ch.marketplace === 'mercadolivre'
+                              ? 'bg-amber-400'
+                              : ch.marketplace === 'amazon'
+                                ? 'bg-sky-500'
+                                : 'bg-orange-500';
                           return (
                             <tr key={ch.marketplace} className="hover:bg-slate-50/70 dark:hover:bg-chumbo-800/40">
                               <th scope="row" className="px-3 py-2.5 font-bold text-slate-900 dark:text-white">
                                 <div className="flex items-center gap-2">
                                   <span
-                                    className={`inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-extrabold ${
-                                      isML
-                                        ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
-                                        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
-                                    }`}
+                                    className={`inline-flex rounded-md px-1.5 py-0.5 text-[10px] font-extrabold ${channelBadgeCls(ch.marketplace)}`}
                                   >
                                     {channelShortLabel(ch.marketplace)}
                                   </span>
@@ -1237,7 +1278,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                 </div>
                                 <div className="mt-1 ml-auto h-1.5 w-20 overflow-hidden rounded-full bg-slate-100 dark:bg-chumbo-800">
                                   <div
-                                    className={`h-full rounded-full ${isML ? 'bg-amber-400' : 'bg-orange-500'}`}
+                                    className={`h-full rounded-full ${barCls}`}
                                     style={{ width: `${Math.min(100, Math.max(0, ch.revenueSharePct))}%` }}
                                   />
                                 </div>
@@ -1508,11 +1549,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                               <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
                                 {report.marketplace === 'all' && item.marketplace && (
                                   <span
-                                    className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${
-                                      item.marketplace === 'mercadolivre'
-                                        ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
-                                        : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
-                                    }`}
+                                    className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${channelBadgeCls(item.marketplace)}`}
                                   >
                                     {channelShortLabel(item.marketplace)}
                                   </span>
@@ -1615,10 +1652,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                       onClick={() =>
                                         setCostModalTarget({
                                           item,
-                                          marketplace:
-                                            item.marketplace === 'shopee' || report.marketplace === 'shopee'
-                                              ? 'shopee'
-                                              : 'mercadolivre',
+                                          marketplace: resolveListingChannel(item),
                                         })
                                       }
                                       className="font-sans font-bold text-cyan-700 hover:underline dark:text-laser-400"
@@ -1634,10 +1668,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                                   onClick={() =>
                                     setCostModalTarget({
                                       item,
-                                      marketplace:
-                                        item.marketplace === 'shopee' || report.marketplace === 'shopee'
-                                          ? 'shopee'
-                                          : 'mercadolivre',
+                                      marketplace: resolveListingChannel(item),
                                     })
                                   }
                                   className="inline-flex items-center gap-1 rounded-lg border border-cyan-300 bg-cyan-50 px-2 py-1 text-[10px] font-bold text-cyan-800 transition hover:bg-cyan-100 dark:border-laser-500/40 dark:bg-laser-500/10 dark:text-laser-300 dark:hover:bg-laser-500/20"
@@ -1921,11 +1952,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 font-mono text-[10px] text-slate-400">
                               {report.marketplace === 'all' && item.marketplace && (
                                 <span
-                                  className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${
-                                    item.marketplace === 'mercadolivre'
-                                      ? 'bg-amber-100 text-amber-900 dark:bg-amber-500/20 dark:text-amber-200'
-                                      : 'bg-orange-100 text-orange-900 dark:bg-orange-500/20 dark:text-orange-200'
-                                  }`}
+                                  className={`rounded px-1 py-0.2 font-sans text-[9px] font-extrabold ${channelBadgeCls(item.marketplace)}`}
                                 >
                                   {channelShortLabel(item.marketplace)}
                                 </span>

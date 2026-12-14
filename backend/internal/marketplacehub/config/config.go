@@ -59,13 +59,17 @@ func LoadFromEnv() (MercadoLivreConfig, ShopeeConfig, AmazonConfig) {
 		RedirectURI: firstEnv("SHOPEE_REDIRECT_URI"),
 		APIBaseURL:  strings.TrimRight(firstEnvOrDefault("https://partner.shopeemobile.com", "SHOPEE_API_BASE_URL"), "/"),
 	}
+	amzMarketplace := firstEnvOrDefault("A2Q3Y263D00KWC", "AMAZON_MARKETPLACE_ID")
+	if strings.EqualFold(amzMarketplace, "BR") {
+		amzMarketplace = "A2Q3Y263D00KWC"
+	}
 	amz := AmazonConfig{
-		ClientID:      firstEnv("AMAZON_CLIENT_ID"),
-		ClientSecret:  firstEnv("AMAZON_CLIENT_SECRET"),
+		ClientID:      firstEnv("AMAZON_CLIENT_ID", "AMAZON_LWA_CLIENT_ID", "AMAZON_APP_ID"),
+		ClientSecret:  firstEnv("AMAZON_CLIENT_SECRET", "AMAZON_LWA_CLIENT_SECRET"),
 		RefreshToken:  firstEnv("AMAZON_REFRESH_TOKEN"),
 		SellerID:      firstEnv("AMAZON_SELLER_ID"),
-		MarketplaceID: firstEnvOrDefault("A2Q3Y263D00KWC", "AMAZON_MARKETPLACE_ID"),
-		APIBaseURL:    strings.TrimRight(firstEnvOrDefault("https://sellingpartnerapi-na.amazon.com", "AMAZON_API_BASE_URL"), "/"),
+		MarketplaceID: amzMarketplace,
+		APIBaseURL:    strings.TrimRight(firstEnvOrDefault("https://sellingpartnerapi-na.amazon.com", "AMAZON_API_BASE_URL", "AMAZON_SP_API_BASE_URL"), "/"),
 		LWATokenURL:   strings.TrimRight(firstEnvOrDefault("https://api.amazon.com/auth/o2/token", "AMAZON_LWA_TOKEN_URL"), "/"),
 	}
 	return ml, sh, amz

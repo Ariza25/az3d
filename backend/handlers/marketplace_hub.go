@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -777,6 +778,112 @@ func (h *MarketplaceHubHandler) AmazonProductTypeDefinition(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, def)
+}
+
+// POST /api/admin/marketplace-hub/amazon/pictures/upload
+// Saves a validated product image and returns a public HTTPS URL suitable for Amazon SP-API media_location.
+func (h *MarketplaceHubHandler) AmazonUploadPicture(c *gin.Context) {
+	tenantID := getTenantID(c)
+	file, err := c.FormFile("file")
+	if err != nil {
+		writeHubError(c, hubdomain.NewBadRequest("MISSING_FILE", "Envie a imagem como multipart/form-data no campo 'file'.", err.Error()))
+		return
+	}
+	if h.cfg != nil && h.cfg.MaxUploadBytes > 0 && file.Size > h.cfg.MaxUploadBytes {
+		writeHubError(c, hubdomain.NewBadRequest("FILE_TOO_LARGE", "Imagem acima do tamanho máximo permitido.", nil))
+		return
+	}
+	ext := strings.ToLower(filepath.Ext(file.Filename))
+	allowed := map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true}
+	if !allowed[ext] {
+		writeHubError(c, hubdomain.NewBadRequest("INVALID_IMAGE_FORMAT", "Formato inválido. Use JPG, PNG ou WEBP.", nil))
+		return
+	}
+
+	dir := filepath.Join("uploads", "products", strconv.Itoa(int(tenantID)))
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		writeHubError(c, err)
+		return
+	}
+	filename := fmt.Sprintf("amz-%d%s", time.Now().UnixNano(), ext)
+	destination := filepath.Join(dir, filename)
+	if err := c.SaveUploadedFile(file, destination); err != nil {
+		writeHubError(c, err)
+		return
+	}
+
+	relPath := "/" + filepath.ToSlash(destination)
+	publicBase := strings.TrimRight(strings.TrimSpace(os.Getenv("API_PUBLIC_BASE_URL")), "/")
+	if publicBase == "" && c.Request != nil && c.Request.Host != "" {
+		scheme := "https"
+		if c.Request.TLS == nil && strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "") {
+			scheme = "http"
+		} else if proto := strings.TrimSpace(c.GetHeader("X-Forwarded-Proto")); proto != "" {
+			scheme = proto
+		}
+		publicBase = scheme + "://" + c.Request.Host
+	}
+	fullURL := publicBase + relPath
+	c.JSON(http.StatusCreated, gin.H{
+		"url":        fullURL,
+		"secure_url": fullURL,
+		"path":       relPath,
+	})
+}
+
+// GET /api/admin/marketplace-hub/amazon/metrics/overview
+func (h *MarketplaceHubHandler) AmazonMetricsOverview(c *gin.Context) {
+	ctx, accountKey := h.tenantCtx(c)
+	_, _, _, amzProv := h.buildProviders()
+	opts := hubdomain.StoreMetricsOptions{
+		AccountKey: accountKey,
+		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
+		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	}
+	metrics, err := amzProv.CollectStoreMetrics(ctx, opts)
+	if err != nil {
+		writeHubError(c, err)
+		return
+	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
+	c.JSON(http.StatusOK, metrics)
+}
+
+// GET /api/admin/marketplace-hub/amazon/metrics/report.pdf
+func (h *MarketplaceHubHandler) AmazonMetricsReportPDF(c *gin.Context) {
+	ctx, accountKey := h.tenantCtx(c)
+	_, _, _, amzProv := h.buildProviders()
+	opts := hubdomain.StoreMetricsOptions{
+		AccountKey: accountKey,
+		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
+		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	}
+	metrics, err := amzProv.CollectStoreMetrics(ctx, opts)
+	if err != nil {
+		writeHubError(c, err)
+		return
+	}
+	enrichStoreMetricsWithAZ3DFinancials(database.DB, getTenantID(c), &metrics)
+	writeHubMetricsPDF(c, metrics)
+}
+
+// POST /api/admin/marketplace-hub/amazon/metrics/report.pdf
+func (h *MarketplaceHubHandler) AmazonRenderMetricsPDF(c *gin.Context) {
+	var metrics hubdomain.StoreMetricsReport
+	if err := decodeHubJSON(c, &metrics); err != nil {
+		writeHubError(c, err)
+		return
+	}
+	if metrics.Marketplace == "" {
+		metrics.Marketplace = hubdomain.MarketplaceAmazon
+	}
+	if metrics.GeneratedAt.IsZero() {
+		metrics.GeneratedAt = time.Now().UTC()
+	}
+	if len(metrics.Recommendations) == 0 {
+		metrics.Recommendations = hubamazon.BuildRecommendations(metrics)
+	}
+	writeHubMetricsPDF(c, metrics)
 }
 
 func writeHubMetricsPDF(c *gin.Context, metrics hubdomain.StoreMetricsReport) {

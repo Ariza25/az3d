@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 
 	"az3d-backend/internal/marketplacehub/domain"
 )
@@ -87,7 +89,28 @@ func (p *Provider) doJSON(ctx context.Context, accountKey, method, apiPath strin
 			return nil, err
 		}
 	}
+	// Light retry on SP-API 429 Too Many Requests respecting context cancellation.
+	for retry := 0; retry < 2 && res.StatusCode == http.StatusTooManyRequests; retry++ {
+		wait := time.Duration(retry+1) * 1200 * time.Millisecond
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(wait):
+		}
+		res, err = attempt(false)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return res, nil
+}
+
+func (p *Provider) resolveMarketplaceID() string {
+	m := strings.TrimSpace(p.cfg.MarketplaceID)
+	if m == "" || strings.EqualFold(m, "BR") {
+		return "A2Q3Y263D00KWC"
+	}
+	return m
 }
 
 // resolveSellerID returns the tenant's stored Amazon SellerID when available, falling back to config.
@@ -107,7 +130,7 @@ func (p *Provider) GetListingsItem(ctx context.Context, accountKey, sku string) 
 		return nil, nil, domain.NewBadRequest("AMAZON_NO_SELLER_ID", "Seller ID da Amazon não configurado para este tenant.", nil)
 	}
 	q := url.Values{}
-	q.Set("marketplaceIds", p.cfg.MarketplaceID)
+	q.Set("marketplaceIds", p.resolveMarketplaceID())
 	q.Set("includedData", "summaries,attributes,issues,offers,fulfillmentAvailability")
 
 	apiPath := fmt.Sprintf("/listings/2021-08-01/items/%s/%s", url.PathEscape(sellerID), url.PathEscape(sku))
@@ -133,7 +156,7 @@ func (p *Provider) GetListingsItem(ctx context.Context, accountKey, sku string) 
 // GetCatalogItem calls GET /catalog/2022-04-01/items/{asin} to extract productType and attributes from a catalog ASIN.
 func (p *Provider) GetCatalogItem(ctx context.Context, accountKey, asin string) (map[string]any, []byte, error) {
 	q := url.Values{}
-	q.Set("marketplaceIds", p.cfg.MarketplaceID)
+	q.Set("marketplaceIds", p.resolveMarketplaceID())
 	q.Set("includedData", "attributes,identifiers,images,productTypes,summaries")
 
 	apiPath := fmt.Sprintf("/catalog/2022-04-01/items/%s", url.PathEscape(asin))
@@ -159,7 +182,7 @@ func (p *Provider) GetCatalogItem(ctx context.Context, accountKey, asin string) 
 // GetProductTypeDefinition calls GET /definitions/2020-09-01/productTypes/{productType} to retrieve JSON Schema rules.
 func (p *Provider) GetProductTypeDefinition(ctx context.Context, accountKey, productType string) (map[string]any, error) {
 	q := url.Values{}
-	q.Set("marketplaceIds", p.cfg.MarketplaceID)
+	q.Set("marketplaceIds", p.resolveMarketplaceID())
 	q.Set("requirements", "LISTING")
 	q.Set("locale", "pt_BR")
 
@@ -187,7 +210,7 @@ func (p *Provider) PutListingsItem(ctx context.Context, accountKey, sku string, 
 		return nil, domain.NewBadRequest("AMAZON_NO_SELLER_ID", "Seller ID da Amazon não configurado para este tenant.", nil)
 	}
 	q := url.Values{}
-	q.Set("marketplaceIds", p.cfg.MarketplaceID)
+	q.Set("marketplaceIds", p.resolveMarketplaceID())
 	q.Set("issueLocale", "pt_BR")
 	if validationPreview {
 		q.Set("mode", "VALIDATION_PREVIEW")

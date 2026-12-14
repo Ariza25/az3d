@@ -49,30 +49,58 @@ func (c *Connector) Provider() string {
 	return "amazon"
 }
 
-func (c *Connector) ExchangeAuthCode(ctx context.Context, account mp.Account, request mp.TokenRequest) (mp.TokenResult, error) {
-	clientID := strings.TrimSpace(os.Getenv("AMAZON_LWA_CLIENT_ID"))
-	clientSecret := strings.TrimSpace(os.Getenv("AMAZON_LWA_CLIENT_SECRET"))
-	if clientID == "" {
-		clientID = strings.TrimSpace(os.Getenv("AMAZON_APP_ID"))
+func amazonClientCredentialsFromEnv() (string, string) {
+	clientID := firstAmazonEnv("AMAZON_CLIENT_ID", "AMAZON_LWA_CLIENT_ID", "AMAZON_APP_ID")
+	clientSecret := firstAmazonEnv("AMAZON_CLIENT_SECRET", "AMAZON_LWA_CLIENT_SECRET")
+	return clientID, clientSecret
+}
+
+func amazonAPIBaseURL() string {
+	baseURL := strings.TrimRight(firstAmazonEnv("AMAZON_API_BASE_URL", "AMAZON_SP_API_BASE_URL"), "/")
+	if baseURL == "" {
+		baseURL = "https://sellingpartnerapi-na.amazon.com"
 	}
-	if clientID == "" || clientSecret == "" || strings.TrimSpace(request.Code) == "" || strings.TrimSpace(request.RedirectURI) == "" {
+	return baseURL
+}
+
+func normalizeAmazonMarketplace(marketplace string) string {
+	m := strings.TrimSpace(marketplace)
+	if m == "" || strings.EqualFold(m, "BR") {
+		if envM := strings.TrimSpace(os.Getenv("AMAZON_MARKETPLACE_ID")); envM != "" && !strings.EqualFold(envM, "BR") {
+			return envM
+		}
+		return "A2Q3Y263D00KWC"
+	}
+	return m
+}
+
+func firstAmazonEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (c *Connector) ExchangeAuthCode(ctx context.Context, account mp.Account, request mp.TokenRequest) (mp.TokenResult, error) {
+	clientID, clientSecret := amazonClientCredentialsFromEnv()
+	if clientID == "" || clientSecret == "" || strings.TrimSpace(request.Code) == "" {
 		return mp.TokenResult{}, mp.ErrNotConfigured
 	}
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", strings.TrimSpace(request.Code))
-	form.Set("redirect_uri", strings.TrimSpace(request.RedirectURI))
+	if strings.TrimSpace(request.RedirectURI) != "" {
+		form.Set("redirect_uri", strings.TrimSpace(request.RedirectURI))
+	}
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)
 	return c.postLWA(ctx, form, account)
 }
 
 func (c *Connector) RefreshAccessToken(ctx context.Context, account mp.Account) (mp.TokenResult, error) {
-	clientID := strings.TrimSpace(os.Getenv("AMAZON_LWA_CLIENT_ID"))
-	clientSecret := strings.TrimSpace(os.Getenv("AMAZON_LWA_CLIENT_SECRET"))
-	if clientID == "" {
-		clientID = strings.TrimSpace(os.Getenv("AMAZON_APP_ID"))
-	}
+	clientID, clientSecret := amazonClientCredentialsFromEnv()
 	if clientID == "" || clientSecret == "" || strings.TrimSpace(account.RefreshToken) == "" {
 		return mp.TokenResult{}, mp.ErrMissingCredentials
 	}
@@ -88,12 +116,8 @@ func (c *Connector) TestConnection(ctx context.Context, account mp.Account) erro
 	if strings.TrimSpace(account.AccessToken) == "" {
 		return mp.ErrMissingCredentials
 	}
-	baseURL := strings.TrimRight(os.Getenv("AMAZON_SP_API_BASE_URL"), "/")
-	if baseURL == "" {
-		baseURL = "https://sellingpartnerapi-na.amazon.com"
-	}
 	var response map[string]any
-	return c.getSignedJSON(ctx, baseURL+"/sellers/v1/marketplaceParticipations", account.AccessToken, &response)
+	return c.getSignedJSON(ctx, amazonAPIBaseURL()+"/sellers/v1/marketplaceParticipations", account.AccessToken, &response)
 }
 
 func (c *Connector) postLWA(ctx context.Context, form url.Values, account mp.Account) (mp.TokenResult, error) {
@@ -134,46 +158,45 @@ func (c *Connector) postLWA(ctx context.Context, form url.Values, account mp.Acc
 }
 
 func (c *Connector) FetchCatalog(ctx context.Context, account mp.Account) (mp.CatalogSyncResult, error) {
-	if strings.TrimSpace(account.AccessToken) == "" || strings.TrimSpace(account.SellerID) == "" || strings.TrimSpace(account.Marketplace) == "" {
+	if strings.TrimSpace(account.AccessToken) == "" || strings.TrimSpace(account.SellerID) == "" {
 		return mp.CatalogSyncResult{Provider: c.Provider()}, mp.ErrMissingCredentials
 	}
 
-	baseURL := strings.TrimRight(os.Getenv("AMAZON_SP_API_BASE_URL"), "/")
-	if baseURL == "" {
-		baseURL = "https://sellingpartnerapi-na.amazon.com"
-	}
+	marketplaceID := normalizeAmazonMarketplace(account.Marketplace)
+	baseURL := amazonAPIBaseURL()
+	const maxPages = 10
+	items := make([]mp.CatalogItem, 0, 20)
+	pageToken := ""
 
-	endpoint, _ := url.Parse(baseURL + "/listings/2021-08-01/items/" + url.PathEscape(account.SellerID))
-	query := endpoint.Query()
-	query.Set("marketplaceIds", account.Marketplace)
-	query.Set("includedData", "summaries,attributes,offers,fulfillmentAvailability")
-	query.Set("pageSize", "20")
-	endpoint.RawQuery = query.Encode()
+	for page := 0; page < maxPages; page++ {
+		endpoint, _ := url.Parse(baseURL + "/listings/2021-08-01/items/" + url.PathEscape(account.SellerID))
+		query := endpoint.Query()
+		query.Set("marketplaceIds", marketplaceID)
+		query.Set("includedData", "summaries,attributes,offers,fulfillmentAvailability")
+		query.Set("pageSize", "20")
+		if pageToken != "" {
+			query.Set("pageToken", pageToken)
+		}
+		endpoint.RawQuery = query.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
-	if err != nil {
-		return mp.CatalogSyncResult{Provider: c.Provider()}, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("x-amz-access-token", account.AccessToken)
-	applyAmazonSigV4(req)
-
-	res, err := c.client.Do(req)
-	if err != nil {
-		return mp.CatalogSyncResult{Provider: c.Provider()}, err
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 {
-		return mp.CatalogSyncResult{Provider: c.Provider()}, &APIError{Operation: "/listings/2021-08-01/items", StatusCode: res.StatusCode}
-	}
-
-	var response amazonListingsResponse
-	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
-		return mp.CatalogSyncResult{Provider: c.Provider()}, err
-	}
-	items := make([]mp.CatalogItem, 0, len(response.Items))
-	for _, item := range response.Items {
-		items = append(items, normalizeItem(item))
+		var response amazonListingsResponse
+		if err := c.getSignedJSON(ctx, endpoint.String(), account.AccessToken, &response); err != nil {
+			if len(items) > 0 {
+				break
+			}
+			return mp.CatalogSyncResult{Provider: c.Provider()}, err
+		}
+		for _, item := range response.Items {
+			if isAmazonParentListing(item) {
+				continue
+			}
+			items = append(items, normalizeItem(item))
+		}
+		nextToken := strings.TrimSpace(response.Pagination.NextToken)
+		if nextToken == "" || len(response.Items) == 0 {
+			break
+		}
+		pageToken = nextToken
 	}
 
 	return mp.CatalogSyncResult{
@@ -184,43 +207,273 @@ func (c *Connector) FetchCatalog(ctx context.Context, account mp.Account) (mp.Ca
 }
 
 func (c *Connector) FetchOrders(ctx context.Context, account mp.Account, input mp.OrderSyncInput) (mp.OrderSyncResult, error) {
-	if strings.TrimSpace(account.AccessToken) == "" || strings.TrimSpace(account.Marketplace) == "" {
+	if strings.TrimSpace(account.AccessToken) == "" {
 		return mp.OrderSyncResult{Provider: c.Provider()}, mp.ErrMissingCredentials
 	}
 	if input.Days <= 0 {
 		input.Days = 7
 	}
 
-	baseURL := strings.TrimRight(os.Getenv("AMAZON_SP_API_BASE_URL"), "/")
-	if baseURL == "" {
-		baseURL = "https://sellingpartnerapi-na.amazon.com"
+	marketplaceID := normalizeAmazonMarketplace(account.Marketplace)
+	baseURL := amazonAPIBaseURL()
+	createdAfter := time.Now().UTC().AddDate(0, 0, -input.Days).Format(time.RFC3339)
+
+	const maxPages = 10
+	rawOrders := make([]amazonOrder, 0, 50)
+	nextToken := ""
+
+	for page := 0; page < maxPages; page++ {
+		endpoint, _ := url.Parse(baseURL + "/orders/v0/orders")
+		query := endpoint.Query()
+		if nextToken != "" {
+			query.Set("NextToken", nextToken)
+		} else {
+			query.Set("MarketplaceIds", marketplaceID)
+			query.Set("CreatedAfter", createdAfter)
+			query.Set("MaxResultsPerPage", "50")
+		}
+		endpoint.RawQuery = query.Encode()
+
+		var response amazonOrdersResponse
+		if err := c.getSignedJSON(ctx, endpoint.String(), account.AccessToken, &response); err != nil {
+			if len(rawOrders) > 0 {
+				break
+			}
+			return mp.OrderSyncResult{Provider: c.Provider()}, err
+		}
+		rawOrders = append(rawOrders, response.Payload.Orders...)
+		nextToken = strings.TrimSpace(response.Payload.NextToken)
+		if nextToken == "" || len(response.Payload.Orders) == 0 {
+			break
+		}
 	}
 
-	endpoint, _ := url.Parse(baseURL + "/orders/v0/orders")
-	query := endpoint.Query()
-	query.Set("MarketplaceIds", account.Marketplace)
-	query.Set("CreatedAfter", time.Now().AddDate(0, 0, -input.Days).Format(time.RFC3339))
-	query.Set("MaxResultsPerPage", "50")
-	endpoint.RawQuery = query.Encode()
+	// Preload modern Finances 2024-06-19 transactions (includes DEFERRED DD7 commissions + RELEASED Easy Ship postage fees)
+	txFinancials := c.fetchFinancialTransactionsRange(ctx, baseURL, account.AccessToken, marketplaceID, createdAfter)
 
-	var response amazonOrdersResponse
-	if err := c.getSignedJSON(ctx, endpoint.String(), account.AccessToken, &response); err != nil {
-		return mp.OrderSyncResult{Provider: c.Provider()}, err
-	}
-
-	orders := make([]mp.Order, 0, len(response.Payload.Orders))
-	for _, order := range response.Payload.Orders {
+	orders := make([]mp.Order, 0, len(rawOrders))
+	for _, order := range rawOrders {
 		items, err := c.fetchOrderItems(ctx, baseURL, account.AccessToken, order.AmazonOrderID)
 		if err != nil {
 			return mp.OrderSyncResult{Provider: c.Provider()}, err
 		}
-		orders = append(orders, normalizeOrder(order, items))
+		normalized := normalizeOrder(order, items)
+		if normalized.Status != "cancelled" {
+			fin, ok := txFinancials[order.AmazonOrderID]
+			if !ok {
+				fin, ok = c.fetchOrderFinancials(ctx, baseURL, account.AccessToken, order.AmazonOrderID)
+			}
+			if ok {
+				normalized.MarketplaceFees = fin.SaleFees
+				if fin.ShippingCost > 0 {
+					normalized.ShippingCost = fin.ShippingCost
+				}
+				if fin.Discounts > 0 {
+					normalized.DiscountAmount = fin.Discounts
+				}
+				normalized.NetAmount = normalized.GrossAmount - normalized.MarketplaceFees - normalized.ShippingCost - normalized.DiscountAmount
+			}
+		}
+		orders = append(orders, normalized)
 	}
 	return mp.OrderSyncResult{
 		Provider: c.Provider(),
 		Orders:   orders,
 		Message:  fmt.Sprintf("%d pedido(s) encontrados na Amazon", len(orders)),
 	}, nil
+}
+
+type amazonOrderFinancials struct {
+	SaleFees     float64
+	ShippingCost float64
+	Discounts    float64
+}
+
+func isAmazonShippingFeeType(feeType string) bool {
+	ft := strings.ToLower(strings.TrimSpace(feeType))
+	return strings.Contains(ft, "postage") ||
+		strings.Contains(ft, "shipping") ||
+		strings.Contains(ft, "easyship") ||
+		strings.Contains(ft, "easy ship") ||
+		strings.Contains(ft, "fba") ||
+		strings.Contains(ft, "fulfillment") ||
+		strings.Contains(ft, "transportation") ||
+		strings.Contains(ft, "freight")
+}
+
+func isAmazonPromoType(name string) bool {
+	ft := strings.ToLower(strings.TrimSpace(name))
+	return strings.Contains(ft, "promo") || strings.Contains(ft, "discount") || strings.Contains(ft, "coupon") || strings.Contains(ft, "rebate")
+}
+
+func (c *Connector) fetchFinancialTransactionsRange(ctx context.Context, baseURL, token, marketplaceID, postedAfter string) map[string]amazonOrderFinancials {
+	out := make(map[string]amazonOrderFinancials)
+	nextToken := ""
+	const maxPages = 10
+
+	for page := 0; page < maxPages; page++ {
+		endpoint, _ := url.Parse(baseURL + "/finances/2024-06-19/transactions")
+		q := endpoint.Query()
+		if nextToken != "" {
+			q.Set("nextToken", nextToken)
+		} else {
+			q.Set("postedAfter", postedAfter)
+			if marketplaceID != "" {
+				q.Set("marketplaceId", marketplaceID)
+			}
+		}
+		endpoint.RawQuery = q.Encode()
+
+		var resp amazonTransactionsResponse
+		if err := c.getSignedJSON(ctx, endpoint.String(), token, &resp); err != nil {
+			break
+		}
+		for _, tx := range resp.Payload.Transactions {
+			orderID := ""
+			for _, id := range tx.RelatedIdentifiers {
+				if strings.EqualFold(id.RelatedIdentifierName, "ORDER_ID") && strings.TrimSpace(id.RelatedIdentifierValue) != "" {
+					orderID = strings.TrimSpace(id.RelatedIdentifierValue)
+					break
+				}
+			}
+			if orderID == "" {
+				continue
+			}
+			// Skip refund transactions from fee accumulation on paid orders.
+			if strings.EqualFold(tx.TransactionType, "Refund") {
+				continue
+			}
+
+			cur := out[orderID]
+			found := false
+			// Prefer item-level breakdowns because ServiceFee items expose MFNPostageFee / Commission explicitly.
+			itemFound := false
+			for _, item := range tx.Items {
+				if applyTxBreakdowns(&cur, item.Breakdowns, item.Description+" "+tx.Description) {
+					itemFound = true
+					found = true
+				}
+			}
+			if !itemFound {
+				if applyTxBreakdowns(&cur, tx.Breakdowns, tx.Description) {
+					found = true
+				}
+			}
+			if found {
+				out[orderID] = cur
+			}
+		}
+		nextToken = strings.TrimSpace(resp.Payload.NextToken)
+		if nextToken == "" || len(resp.Payload.Transactions) == 0 {
+			break
+		}
+	}
+	return out
+}
+
+func applyTxBreakdowns(dst *amazonOrderFinancials, nodes []amazonTxBreakdown, fallbackLabel string) bool {
+	found := false
+	for _, n := range nodes {
+		bt := strings.ToLower(strings.TrimSpace(n.BreakdownType))
+		switch bt {
+		case "amazonfees":
+			if len(n.Breakdowns) > 0 {
+				for _, child := range n.Breakdowns {
+					cost := -child.BreakdownAmount.CurrencyAmount
+					if cost <= 0 {
+						continue
+					}
+					found = true
+					label := child.BreakdownType + " " + fallbackLabel
+					if isAmazonShippingFeeType(label) {
+						dst.ShippingCost += cost
+					} else if isAmazonPromoType(child.BreakdownType) {
+						dst.Discounts += cost
+					} else {
+						dst.SaleFees += cost
+					}
+				}
+			} else {
+				cost := -n.BreakdownAmount.CurrencyAmount
+				if cost > 0 {
+					found = true
+					if isAmazonShippingFeeType(fallbackLabel) {
+						dst.ShippingCost += cost
+					} else {
+						dst.SaleFees += cost
+					}
+				}
+			}
+		case "expenses", "sales":
+			if applyTxBreakdowns(dst, n.Breakdowns, fallbackLabel) {
+				found = true
+			}
+		default:
+			if isAmazonPromoType(bt) {
+				cost := -n.BreakdownAmount.CurrencyAmount
+				if cost > 0 {
+					found = true
+					dst.Discounts += cost
+				}
+			} else if len(n.Breakdowns) > 0 {
+				if applyTxBreakdowns(dst, n.Breakdowns, fallbackLabel) {
+					found = true
+				}
+			}
+		}
+	}
+	return found
+}
+
+func (c *Connector) fetchOrderFinancials(ctx context.Context, baseURL, token, orderID string) (amazonOrderFinancials, bool) {
+	if strings.TrimSpace(orderID) == "" {
+		return amazonOrderFinancials{}, false
+	}
+	endpoint := baseURL + "/finances/v0/orders/" + url.PathEscape(orderID) + "/financialEvents"
+	var resp amazonFinancialEventsResponse
+	if err := c.getSignedJSON(ctx, endpoint, token, &resp); err != nil {
+		return amazonOrderFinancials{}, false
+	}
+	var out amazonOrderFinancials
+	found := false
+	for _, ev := range resp.Payload.FinancialEvents.ShipmentEventList {
+		for _, item := range ev.ShipmentItemList {
+			for _, fee := range item.ItemFeeList {
+				cost := -fee.FeeAmount.CurrencyAmount
+				if cost <= 0 {
+					continue
+				}
+				found = true
+				if isAmazonShippingFeeType(fee.FeeType) {
+					out.ShippingCost += cost
+				} else {
+					out.SaleFees += cost
+				}
+			}
+			for _, promo := range item.PromotionList {
+				cost := -promo.PromotionAmount.CurrencyAmount
+				if cost > 0 {
+					found = true
+					out.Discounts += cost
+				}
+			}
+		}
+	}
+	for _, sev := range resp.Payload.FinancialEvents.ServiceFeeEventList {
+		for _, fee := range sev.FeeList {
+			cost := -fee.FeeAmount.CurrencyAmount
+			if cost <= 0 {
+				continue
+			}
+			found = true
+			if isAmazonShippingFeeType(fee.FeeType + " " + sev.FeeDescription) {
+				out.ShippingCost += cost
+			} else {
+				out.SaleFees += cost
+			}
+		}
+	}
+	return out, found
 }
 
 func (c *Connector) fetchOrderItems(ctx context.Context, baseURL string, token string, orderID string) ([]amazonOrderItem, error) {
@@ -252,7 +505,10 @@ func (c *Connector) getSignedJSON(ctx context.Context, endpoint string, token st
 }
 
 type amazonListingsResponse struct {
-	Items []amazonListingItem `json:"items"`
+	Items      []amazonListingItem `json:"items"`
+	Pagination struct {
+		NextToken string `json:"nextToken"`
+	} `json:"pagination"`
 }
 
 type amazonTokenResponse struct {
@@ -270,17 +526,70 @@ type amazonListingItem struct {
 }
 
 type amazonSummary struct {
-	ItemName  string   `json:"itemName"`
-	Status    []string `json:"status"`
-	MainImage struct {
+	ASIN        string   `json:"asin"`
+	ProductType string   `json:"productType"`
+	ItemName    string   `json:"itemName"`
+	Status      []string `json:"status"`
+	MainImage   struct {
 		Link string `json:"link"`
 	} `json:"mainImage"`
 }
 
+// flexFloat unmarshals both JSON numbers (32.9) and JSON strings ("32.90") returned by Amazon SP-API.
+type flexFloat float64
+
+func (f *flexFloat) UnmarshalJSON(data []byte) error {
+	s := strings.TrimSpace(string(data))
+	if s == "" || s == "null" {
+		*f = 0
+		return nil
+	}
+	s = strings.Trim(s, `"`)
+	if s == "" {
+		*f = 0
+		return nil
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return err
+	}
+	*f = flexFloat(v)
+	return nil
+}
+
 type amazonOffer struct {
 	Price struct {
-		Amount float64 `json:"amount"`
+		Amount flexFloat `json:"amount"`
 	} `json:"price"`
+}
+
+type amazonTransactionsResponse struct {
+	Payload struct {
+		NextToken    string `json:"nextToken"`
+		Transactions []struct {
+			TransactionType    string `json:"transactionType"`
+			TransactionStatus  string `json:"transactionStatus"`
+			Description        string `json:"description"`
+			RelatedIdentifiers []struct {
+				RelatedIdentifierName  string `json:"relatedIdentifierName"`
+				RelatedIdentifierValue string `json:"relatedIdentifierValue"`
+			} `json:"relatedIdentifiers"`
+			Items []struct {
+				Description string              `json:"description"`
+				Breakdowns  []amazonTxBreakdown `json:"breakdowns"`
+			} `json:"items"`
+			Breakdowns []amazonTxBreakdown `json:"breakdowns"`
+		} `json:"transactions"`
+	} `json:"payload"`
+}
+
+type amazonTxBreakdown struct {
+	BreakdownType   string `json:"breakdownType"`
+	BreakdownAmount struct {
+		CurrencyCode   string  `json:"currencyCode"`
+		CurrencyAmount float64 `json:"currencyAmount"`
+	} `json:"breakdownAmount"`
+	Breakdowns []amazonTxBreakdown `json:"breakdowns"`
 }
 
 type amazonFulfillmentStatus struct {
@@ -289,7 +598,46 @@ type amazonFulfillmentStatus struct {
 
 type amazonOrdersResponse struct {
 	Payload struct {
-		Orders []amazonOrder `json:"Orders"`
+		NextToken string        `json:"NextToken"`
+		Orders    []amazonOrder `json:"Orders"`
+	} `json:"payload"`
+}
+
+type amazonFinancialEventsResponse struct {
+	Payload struct {
+		FinancialEvents struct {
+			ShipmentEventList []struct {
+				AmazonOrderID    string `json:"AmazonOrderId"`
+				ShipmentItemList []struct {
+					SellerSKU   string `json:"SellerSKU"`
+					ItemFeeList []struct {
+						FeeType   string `json:"FeeType"`
+						FeeAmount struct {
+							CurrencyCode   string  `json:"CurrencyCode"`
+							CurrencyAmount float64 `json:"CurrencyAmount"`
+						} `json:"FeeAmount"`
+					} `json:"ItemFeeList"`
+					PromotionList []struct {
+						PromotionType   string `json:"PromotionType"`
+						PromotionAmount struct {
+							CurrencyCode   string  `json:"CurrencyCode"`
+							CurrencyAmount float64 `json:"CurrencyAmount"`
+						} `json:"PromotionAmount"`
+					} `json:"PromotionList"`
+				} `json:"ShipmentItemList"`
+			} `json:"ShipmentEventList"`
+			ServiceFeeEventList []struct {
+				AmazonOrderID  string `json:"AmazonOrderId"`
+				FeeDescription string `json:"FeeDescription"`
+				FeeList        []struct {
+					FeeType   string `json:"FeeType"`
+					FeeAmount struct {
+						CurrencyCode   string  `json:"CurrencyCode"`
+						CurrencyAmount float64 `json:"CurrencyAmount"`
+					} `json:"FeeAmount"`
+				} `json:"FeeList"`
+			} `json:"ServiceFeeEventList"`
+		} `json:"FinancialEvents"`
 	} `json:"payload"`
 }
 
@@ -327,36 +675,66 @@ type amazonMoney struct {
 	Amount       float64 `json:"Amount,string"`
 }
 
+func isAmazonParentListing(item amazonListingItem) bool {
+	if len(item.Offers) > 0 || len(item.FulfillmentAvailability) > 0 {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(stringAttribute(item.Attributes, "parentage_level")), "parent")
+}
+
 func normalizeItem(item amazonListingItem) mp.CatalogItem {
 	title := item.SKU
 	imageURL := ""
+	asin := ""
 	status := "active"
 	if len(item.Summaries) > 0 {
 		if item.Summaries[0].ItemName != "" {
 			title = item.Summaries[0].ItemName
 		}
+		asin = strings.TrimSpace(item.Summaries[0].ASIN)
 		imageURL = item.Summaries[0].MainImage.Link
-		if len(item.Summaries[0].Status) > 0 && strings.ToUpper(item.Summaries[0].Status[0]) != "BUYABLE" {
-			status = "paused"
+		if len(item.Summaries[0].Status) > 0 {
+			isBuyable := false
+			for _, st := range item.Summaries[0].Status {
+				up := strings.ToUpper(strings.TrimSpace(st))
+				if up == "BUYABLE" || up == "DISCOVERABLE" {
+					isBuyable = true
+					break
+				}
+			}
+			if !isBuyable {
+				status = "paused"
+			}
 		}
 	}
 
 	price := 0.0
 	if len(item.Offers) > 0 {
-		price = item.Offers[0].Price.Amount
+		price = float64(item.Offers[0].Price.Amount)
 	}
 	stock := 0
-	if len(item.FulfillmentAvailability) > 0 {
-		stock = item.FulfillmentAvailability[0].Quantity
+	for _, fa := range item.FulfillmentAvailability {
+		stock += fa.Quantity
 	}
 	material := stringAttribute(item.Attributes, "material")
+	description := stringAttribute(item.Attributes, "product_description")
+	if description == "" {
+		description = title
+	}
+	externalID := item.SKU
+	externalURL := ""
+	if asin != "" {
+		externalID = asin
+		externalURL = "https://www.amazon.com.br/dp/" + asin
+	}
 
 	return mp.CatalogItem{
-		ExternalItemID: item.SKU,
+		ExternalItemID: externalID,
 		ExternalSKU:    item.SKU,
 		ExternalTitle:  title,
+		ExternalURL:    externalURL,
 		Title:          title,
-		Description:    title,
+		Description:    description,
 		Price:          price,
 		ImageURL:       imageURL,
 		Material:       material,
@@ -365,6 +743,8 @@ func normalizeItem(item amazonListingItem) mp.CatalogItem {
 		ColorImages:    []mp.CatalogColorImage{{ColorName: "Padrao", ImageURL: imageURL, SortOrder: 0}},
 		ColorStocks:    []mp.CatalogColorStock{{ColorName: "Padrao", StockQty: stock}},
 		Raw: map[string]any{
+			"sku":   item.SKU,
+			"asin":  asin,
 			"stock": strconv.Itoa(stock),
 		},
 	}

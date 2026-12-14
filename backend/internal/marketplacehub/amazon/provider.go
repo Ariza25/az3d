@@ -59,6 +59,8 @@ func (p *Provider) Info(ctx context.Context, accountKey string) (domain.Marketpl
 			"compliance_guard",
 			"remote_validation_preview",
 			"publish_put_listings_item",
+			"store_metrics_overview",
+			"store_metrics_pdf_report",
 		},
 	}, nil
 }
@@ -90,7 +92,7 @@ func (p *Provider) ImportTemplateFromReference(ctx context.Context, req domain.I
 		sourceID = parsed.ASIN
 	}
 
-	sanitized, meta := SanitizeListing(rawItem, p.cfg.MarketplaceID)
+	sanitized, meta := SanitizeListing(rawItem, p.resolveMarketplaceID())
 	productType := asString(sanitized["productType"])
 	attrs, _ := sanitized["attributes"].(map[string]any)
 	desc := extractFirstAttrString(attrs, "product_description")
@@ -126,7 +128,7 @@ func (p *Provider) ImportTemplateFromRawJSON(ctx context.Context, req domain.Imp
 		return domain.ListingTemplate{}, domain.NewBadRequest("INVALID_JSON", "raw_listing_json inválido.", err.Error())
 	}
 
-	sanitized, meta := SanitizeListing(raw, p.cfg.MarketplaceID)
+	sanitized, meta := SanitizeListing(raw, p.resolveMarketplaceID())
 	attrs, _ := sanitized["attributes"].(map[string]any)
 
 	accountKey := firstNonEmpty(req.AccountKey, "default")
@@ -156,7 +158,7 @@ func (p *Provider) ImportTemplateFromRawJSON(ctx context.Context, req domain.Imp
 
 // PrepareListing merges template + new product overrides and evaluates Amazon SP-API compliance rules.
 func (p *Provider) PrepareListing(_ context.Context, tpl domain.ListingTemplate, req domain.PublishProductRequest) (domain.PreparedListing, error) {
-	payload, sku, description := MergeTemplateWithRequest(tpl, req, p.cfg.MarketplaceID)
+	payload, sku, description := MergeTemplateWithRequest(tpl, req, p.resolveMarketplaceID())
 
 	var tplPics []string
 	var tplGTIN string

@@ -1,5 +1,5 @@
 export type HubMarketplaceID = 'mercadolivre' | 'shopee' | 'amazon';
-export type HubReportChannelID = 'mercadolivre' | 'shopee' | 'all';
+export type HubReportChannelID = 'mercadolivre' | 'shopee' | 'amazon' | 'all';
 
 export interface HubMarketplaceInfo {
   id: HubMarketplaceID;

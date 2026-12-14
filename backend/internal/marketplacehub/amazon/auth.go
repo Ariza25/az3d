@@ -36,7 +36,7 @@ func (p *Provider) BuildAuthURL(_ context.Context, accountKey string) (domain.Au
 	return domain.AuthURLResult{
 		Marketplace: domain.MarketplaceAmazon,
 		AccountKey:  accountKey,
-		AuthURL:     "https://sellercentral.amazon.com.br/apps/manage",
+		AuthURL:     "https://sellercentral.amazon.com.br/sellingpartner/developerconsole",
 		State:       "self_authorized_lwa",
 		ExpiresAt:   time.Now().UTC().Add(15 * time.Minute),
 	}, nil
@@ -91,14 +91,8 @@ func (p *Provider) AuthStatus(ctx context.Context, accountKey string) (domain.Au
 	return p.tokenToStatus(accountKey, tok), nil
 }
 
-// ensureAccessToken returns a valid LWA x-amz-access-token, auto-refreshing via AMAZON_REFRESH_TOKEN when needed.
+// ensureAccessToken returns a valid LWA x-amz-access-token, auto-refreshing via tenant Refresh Token (or env fallback).
 func (p *Provider) ensureAccessToken(ctx context.Context, accountKey string, forceRefresh bool) (string, error) {
-	if !p.cfg.IsConfigured() {
-		return "", domain.NewUnauthorized(
-			"AMAZON_NOT_CONFIGURED",
-			"Configure AMAZON_CLIENT_ID, AMAZON_CLIENT_SECRET, AMAZON_REFRESH_TOKEN e AMAZON_SELLER_ID nas variáveis de ambiente.",
-		)
-	}
 	if accountKey == "" {
 		accountKey = "default"
 	}
@@ -108,9 +102,16 @@ func (p *Provider) ensureAccessToken(ctx context.Context, accountKey string, for
 		if err != nil {
 			return "", err
 		}
-		if tok != nil && !tok.IsExpiredOrExpiring(5*time.Minute) {
+		if tok != nil && tok.AccessToken != "" && !tok.IsExpiredOrExpiring(5*time.Minute) {
 			return tok.AccessToken, nil
 		}
+	}
+
+	if !p.cfg.IsConfigured() {
+		return "", domain.NewUnauthorized(
+			"AMAZON_NOT_CONFIGURED",
+			"Configure AMAZON_CLIENT_ID e AMAZON_CLIENT_SECRET no servidor (e conecte sua conta Amazon na aba Conexões & Sync).",
+		)
 	}
 
 	p.refreshMu.Lock()
@@ -118,7 +119,7 @@ func (p *Provider) ensureAccessToken(ctx context.Context, accountKey string, for
 
 	if !forceRefresh {
 		tok, err := p.store.GetOAuthToken(ctx, domain.MarketplaceAmazon, accountKey)
-		if err == nil && tok != nil && !tok.IsExpiredOrExpiring(5*time.Minute) {
+		if err == nil && tok != nil && tok.AccessToken != "" && !tok.IsExpiredOrExpiring(5*time.Minute) {
 			return tok.AccessToken, nil
 		}
 	}
@@ -134,19 +135,24 @@ func (p *Provider) refreshLocked(ctx context.Context, accountKey string) (*domai
 	if !p.cfg.IsConfigured() {
 		return nil, domain.NewBadRequest(
 			"AMAZON_NOT_CONFIGURED",
-			"Configure AMAZON_CLIENT_ID, AMAZON_CLIENT_SECRET, AMAZON_REFRESH_TOKEN e AMAZON_SELLER_ID nas variáveis de ambiente.",
+			"Configure AMAZON_CLIENT_ID e AMAZON_CLIENT_SECRET nas variáveis de ambiente do servidor.",
 			nil,
 		)
 	}
 
 	refreshToken := p.cfg.RefreshToken
-	if stored, err := p.store.GetOAuthToken(ctx, domain.MarketplaceAmazon, accountKey); err == nil && stored != nil && stored.RefreshToken != "" {
-		refreshToken = stored.RefreshToken
+	var existingSellerID, existingSellerName string
+	if stored, err := p.store.GetOAuthToken(ctx, domain.MarketplaceAmazon, accountKey); err == nil && stored != nil {
+		if strings.TrimSpace(stored.RefreshToken) != "" {
+			refreshToken = strings.TrimSpace(stored.RefreshToken)
+		}
+		existingSellerID = strings.TrimSpace(stored.SellerID)
+		existingSellerName = strings.TrimSpace(stored.SellerName)
 	}
 	if refreshToken == "" {
 		return nil, domain.NewUnauthorized(
 			"AMAZON_NO_REFRESH_TOKEN",
-			"Informe AMAZON_REFRESH_TOKEN (gerado no Seller Central → Apps & Services → Develop Apps) nas variáveis de ambiente.",
+			"Conta Amazon não conectada. Informe Seller ID e LWA Refresh Token na aba Conexões & Sync.",
 		)
 	}
 
@@ -160,7 +166,7 @@ func (p *Provider) refreshLocked(ctx context.Context, accountKey string) (*domai
 	if err != nil {
 		return nil, err
 	}
-	if _, err := p.persistLWAToken(ctx, accountKey, tr, refreshToken); err != nil {
+	if _, err := p.persistLWATokenWithSeller(ctx, accountKey, tr, refreshToken, existingSellerID, existingSellerName); err != nil {
 		return nil, err
 	}
 	return p.store.GetOAuthToken(ctx, domain.MarketplaceAmazon, accountKey)
@@ -198,6 +204,10 @@ func (p *Provider) exchangeLWAToken(ctx context.Context, form url.Values) (*lwaT
 }
 
 func (p *Provider) persistLWAToken(ctx context.Context, accountKey string, tr *lwaTokenResponse, fallbackRefresh string) (domain.AuthStatus, error) {
+	return p.persistLWATokenWithSeller(ctx, accountKey, tr, fallbackRefresh, "", "")
+}
+
+func (p *Provider) persistLWATokenWithSeller(ctx context.Context, accountKey string, tr *lwaTokenResponse, fallbackRefresh, sellerID, sellerName string) (domain.AuthStatus, error) {
 	refresh := tr.RefreshToken
 	if refresh == "" {
 		refresh = fallbackRefresh
@@ -206,9 +216,16 @@ func (p *Provider) persistLWAToken(ctx context.Context, accountKey string, tr *l
 	if expiresIn <= 0 {
 		expiresIn = 3600 // LWA default: 1 hour
 	}
+	resolvedSellerID := firstNonEmpty(sellerID, p.cfg.SellerID)
+	resolvedSellerName := firstNonEmpty(sellerName, func() string {
+		if resolvedSellerID != "" {
+			return "Amazon Seller " + resolvedSellerID
+		}
+		return "Amazon Seller"
+	}())
 	metaBytes, _ := json.Marshal(map[string]any{
-		"marketplace_id": p.cfg.MarketplaceID,
-		"seller_id":      p.cfg.SellerID,
+		"marketplace_id": p.resolveMarketplaceID(),
+		"seller_id":      resolvedSellerID,
 	})
 	tok := domain.OAuthToken{
 		Marketplace:  domain.MarketplaceAmazon,
@@ -217,8 +234,8 @@ func (p *Provider) persistLWAToken(ctx context.Context, accountKey string, tr *l
 		RefreshToken: refresh,
 		TokenType:    tr.TokenType,
 		ExpiresAt:    time.Now().UTC().Add(time.Duration(expiresIn) * time.Second),
-		SellerID:     p.cfg.SellerID,
-		SellerName:   "Amazon Seller " + p.cfg.SellerID,
+		SellerID:     resolvedSellerID,
+		SellerName:   resolvedSellerName,
 		MetadataJSON: string(metaBytes),
 	}
 	if err := p.store.UpsertOAuthToken(ctx, tok); err != nil {
@@ -234,18 +251,20 @@ func (p *Provider) tokenToStatus(accountKey string, tok *domain.OAuthToken) doma
 		Configured:  p.cfg.IsConfigured(),
 		SellerID:    p.cfg.SellerID,
 		Metadata: map[string]any{
-			"marketplace_id":      p.cfg.MarketplaceID,
+			"marketplace_id":      p.resolveMarketplaceID(),
 			"has_env_refresh_tok": p.cfg.RefreshToken != "",
 		},
 	}
-	if tok != nil && tok.AccessToken != "" {
+	if tok != nil && (tok.AccessToken != "" || (tok.RefreshToken != "" && p.cfg.IsConfigured())) {
 		st.Authenticated = true
 		if tok.SellerID != "" {
 			st.SellerID = tok.SellerID
 		}
 		st.SellerName = tok.SellerName
-		exp := tok.ExpiresAt
-		st.ExpiresAt = &exp
+		if !tok.ExpiresAt.IsZero() {
+			exp := tok.ExpiresAt
+			st.ExpiresAt = &exp
+		}
 	}
 	return st
 }

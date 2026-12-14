@@ -198,10 +198,22 @@ func TestGenerateStoreMetricsPDF_ProducesValidMultiSectionPDF(t *testing.T) {
 		t.Fatalf("unexpectedly small PDF output: %d bytes", len(pdfBytes))
 	}
 
+	// Amazon Seller snapshot must also render a valid PDF.
+	sample.Marketplace = domain.MarketplaceAmazon
+	sample.Seller.Nickname = "AZ 3D Studio"
+	sample.Seller.ReputationLabel = "Ideal (Saudável)"
+	amzPDF, err := GenerateStoreMetricsPDF(sample)
+	if err != nil {
+		t.Fatalf("GenerateStoreMetricsPDF (amazon) failed: %v", err)
+	}
+	if !bytes.HasPrefix(amzPDF, []byte("%PDF-")) || len(amzPDF) < 4000 {
+		t.Fatalf("invalid amazon PDF output (len=%d)", len(amzPDF))
+	}
+
 	// Consolidated "all" marketplace snapshot must also render a valid PDF.
 	sample.Marketplace = domain.MarketplaceAll
-	sample.Seller.Nickname = "AZ3D_ML + AZ3D_Shopee"
-	sample.Seller.ReputationLabel = "Consolidado (2 canais)"
+	sample.Seller.Nickname = "AZ3D_ML + AZ3D_Shopee + AZ3D_Amazon"
+	sample.Seller.ReputationLabel = "Consolidado (3 canais)"
 	allPDF, err := GenerateStoreMetricsPDF(sample)
 	if err != nil {
 		t.Fatalf("GenerateStoreMetricsPDF (all) failed: %v", err)

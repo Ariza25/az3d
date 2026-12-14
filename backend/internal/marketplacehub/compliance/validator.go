@@ -255,13 +255,38 @@ func validateAmazon(payload map[string]any, description string, ctx Context) dom
 	}
 
 	gtin := extractAmazonAttrValue(attrs, "externally_assigned_product_identifier")
-	checkGTIN(gtin, "attributes.externally_assigned_product_identifier", ctx, addErr, addWarn)
+	if gtin != "" || !extractAmazonBoolAttr(attrs, "supplier_declared_has_product_identifier_exemption") {
+		checkGTIN(gtin, "attributes.externally_assigned_product_identifier", ctx, addErr, addWarn)
+	}
 
 	return domain.ComplianceReport{
 		Passed:   len(errs) == 0,
 		Errors:   errs,
 		Warnings: warns,
 	}
+}
+
+func extractAmazonBoolAttr(attrs map[string]any, key string) bool {
+	if attrs == nil {
+		return false
+	}
+	switch list := attrs[key].(type) {
+	case []any:
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if b, okB := m["value"].(bool); okB && b {
+					return true
+				}
+			}
+		}
+	case []map[string]any:
+		for _, m := range list {
+			if b, okB := m["value"].(bool); okB && b {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkTextPolicy(field, text string, addErr, addWarn func(rule, field, msg string)) {

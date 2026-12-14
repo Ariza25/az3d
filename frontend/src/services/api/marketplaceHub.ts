@@ -211,7 +211,7 @@ export const marketplaceHubApi = {
   },
 
   uploadHubPicture: async (
-    marketplace: 'mercadolivre' | 'shopee',
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon',
     file: File,
     tenantId?: number,
   ): Promise<Record<string, any>> => {
@@ -223,6 +223,13 @@ export const marketplaceHubApi = {
       body: form,
     });
     return readJsonResponse(res, 'Erro ao enviar imagem para o marketplace');
+  },
+
+  getHubAmazonProductTypeDefinition: async (productType: string, tenantId?: number): Promise<any> => {
+    const res = await fetch(`${HUB_BASE}/amazon/product-types/${encodeURIComponent(productType)}`, {
+      headers: getAdminHeaders(tenantId),
+    });
+    return readJsonResponse(res, 'Erro ao consultar atributos do productType na Amazon');
   },
 
   getHubShopeeLogistics: async (tenantId?: number): Promise<any> => {
@@ -254,7 +261,7 @@ export const marketplaceHubApi = {
 
   // --- Store Diagnostics & Executive PDF Reports ---
   getHubStoreMetrics: async (
-    marketplace: 'mercadolivre' | 'shopee',
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon',
     days = 30,
     maxItems = 50,
     tenantId?: number,
@@ -267,7 +274,7 @@ export const marketplaceHubApi = {
   },
 
   downloadHubStoreMetricsPDF: async (
-    marketplace: 'mercadolivre' | 'shopee',
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon',
     days = 30,
     maxItems = 50,
     inline = false,
@@ -285,7 +292,7 @@ export const marketplaceHubApi = {
   },
 
   renderHubStoreMetricsPDFFromSnapshot: async (
-    marketplace: 'mercadolivre' | 'shopee' | 'all',
+    marketplace: 'mercadolivre' | 'shopee' | 'amazon' | 'all',
     report: HubStoreMetricsReport,
     inline = false,
     tenantId?: number,

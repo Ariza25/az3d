@@ -123,6 +123,16 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
     Array<{ name: string; sku: string; price: string; stock: string; image_id: string }>
   >([]);
 
+  // Amazon BR-specific controls
+  const [amazonBrand, setAmazonBrand] = useState('Genérico');
+  const [amazonGtinExemption, setAmazonGtinExemption] = useState(false);
+  const [amazonBulletPoints, setAmazonBulletPoints] = useState('');
+  const [amazonCondition, setAmazonCondition] = useState<'new' | 'used'>('new');
+  const [amazonPkgWeightGrams, setAmazonPkgWeightGrams] = useState('');
+  const [amazonPkgLength, setAmazonPkgLength] = useState('');
+  const [amazonPkgWidth, setAmazonPkgWidth] = useState('');
+  const [amazonPkgHeight, setAmazonPkgHeight] = useState('');
+
   // Results
   const [previewResult, setPreviewResult] = useState<HubPreparedListing | null>(null);
   const [validationResult, setValidationResult] = useState<HubValidationResult | null>(null);
@@ -171,16 +181,46 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
     setSelectedTemplateId(tpl.id);
     setCategoryId(tpl.category_id || '');
     setFamilyName(String(tpl.sanitized_payload?.family_name || ''));
-    setTitle(String(tpl.sanitized_payload?.title || tpl.sanitized_payload?.item_name || ''));
-    setPrice(
-      tpl.sanitized_payload?.price != null
-        ? String(tpl.sanitized_payload.price)
-        : tpl.sanitized_payload?.original_price != null
-          ? String(tpl.sanitized_payload.original_price)
-          : '',
-    );
-    setListingTypeId(String(tpl.sanitized_payload?.listing_type_id || ''));
-    setDescription(tpl.description || '');
+    if (tpl.marketplace === 'amazon') {
+      const attrs = tpl.sanitized_payload?.attributes || {};
+      const amzTitle = attrs?.item_name?.[0]?.value || '';
+      const amzPrice = attrs?.purchasable_offer?.[0]?.our_price?.[0]?.schedule?.[0]?.value_with_tax;
+      const amzDesc = tpl.description || attrs?.product_description?.[0]?.value || '';
+      const amzBrand = attrs?.brand?.[0]?.value || 'Genérico';
+      const amzExempt = Boolean(attrs?.supplier_declared_has_product_identifier_exemption?.[0]?.value);
+      const amzBullets = Array.isArray(attrs?.bullet_point)
+        ? attrs.bullet_point
+            .map((b: any) => (typeof b?.value === 'string' ? b.value.trim() : ''))
+            .filter(Boolean)
+            .join('\n')
+        : '';
+      const pkgWeight = attrs?.item_package_weight?.[0]?.value;
+      const pkgDim = attrs?.item_package_dimensions?.[0];
+
+      setTitle(String(amzTitle));
+      setPrice(amzPrice != null ? String(amzPrice) : '');
+      setListingTypeId('');
+      setDescription(String(amzDesc));
+      setAmazonBrand(String(amzBrand));
+      setAmazonGtinExemption(amzExempt);
+      setAmazonBulletPoints(amzBullets);
+      setAmazonCondition('new');
+      setAmazonPkgWeightGrams(pkgWeight != null ? String(pkgWeight) : '');
+      setAmazonPkgLength(pkgDim?.length?.value != null ? String(pkgDim.length.value) : '');
+      setAmazonPkgWidth(pkgDim?.width?.value != null ? String(pkgDim.width.value) : '');
+      setAmazonPkgHeight(pkgDim?.height?.value != null ? String(pkgDim.height.value) : '');
+    } else {
+      setTitle(String(tpl.sanitized_payload?.title || tpl.sanitized_payload?.item_name || ''));
+      setPrice(
+        tpl.sanitized_payload?.price != null
+          ? String(tpl.sanitized_payload.price)
+          : tpl.sanitized_payload?.original_price != null
+            ? String(tpl.sanitized_payload.original_price)
+            : '',
+      );
+      setListingTypeId(String(tpl.sanitized_payload?.listing_type_id || ''));
+      setDescription(tpl.description || '');
+    }
     setPictures([]);
     if (tpl.marketplace === 'shopee') {
       const w = tpl.sanitized_payload?.weight;
@@ -322,14 +362,14 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
   };
 
   const handleInspectCategoryAttrs = async (catId: string, mp: HubMarketplaceID = marketplace) => {
-    if (!catId || (mp !== 'mercadolivre' && mp !== 'shopee')) return;
+    if (!catId) return;
     setBusyAction('attrs');
     try {
       if (mp === 'mercadolivre') {
         const res = await api.getHubMLCategoryAttributes(catId, true, tenantId);
         setInspectedCategory(catId);
         setCategoryAttrs(res.attributes || []);
-      } else {
+      } else if (mp === 'shopee') {
         const res = await api.getHubShopeeCategoryAttributes(catId, 'pt-BR', tenantId);
         const list = Array.isArray(res?.response?.attribute_list)
           ? res.response.attribute_list
@@ -344,6 +384,21 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
             mandatory: Boolean(a.is_mandatory),
           })),
         );
+      } else {
+        const res = await api.getHubAmazonProductTypeDefinition(catId, tenantId);
+        const groups = res?.propertyGroups && typeof res.propertyGroups === 'object' ? res.propertyGroups : {};
+        const extracted: Array<Record<string, any>> = [];
+        for (const [groupKey, groupVal] of Object.entries<any>(groups)) {
+          const propNames: string[] = Array.isArray(groupVal?.propertyNames) ? groupVal.propertyNames : [];
+          for (const prop of propNames) {
+            extracted.push({
+              id: prop,
+              name: groupVal?.title || groupKey,
+            });
+          }
+        }
+        setInspectedCategory(catId);
+        setCategoryAttrs(extracted.slice(0, 60));
       }
     } catch (err: any) {
       onMessage({ type: 'error', text: err.message || 'Erro ao buscar atributos da categoria.' });
@@ -405,7 +460,7 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
   const handleUploadPicture = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
-    if (!file || (marketplace !== 'mercadolivre' && marketplace !== 'shopee')) return;
+    if (!file) return;
     setBusyAction('upload');
     try {
       const uploaded = await api.uploadHubPicture(marketplace, file, tenantId);
@@ -510,6 +565,42 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
       if (cleanVars.length > 0) {
         req.variation_tier_name = variationTierName.trim() || 'Cor';
         req.variations = cleanVars;
+      }
+    }
+
+    if (marketplace === 'amazon') {
+      req.condition = amazonCondition;
+      const extra: Record<string, any> = {};
+      if (amazonBrand.trim()) {
+        extra.brand = amazonBrand.trim();
+      }
+      if (amazonGtinExemption && !gtin.trim()) {
+        extra.gtin_exemption = true;
+      }
+      const bullets = amazonBulletPoints
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      if (bullets.length > 0) {
+        extra.bullet_points = bullets;
+      }
+      if (amazonPkgWeightGrams.trim()) {
+        const w = Number(amazonPkgWeightGrams.replace(',', '.'));
+        if (!Number.isNaN(w) && w > 0) extra.package_weight_grams = w;
+      }
+      const pLen = Number(amazonPkgLength.replace(',', '.'));
+      const pWid = Number(amazonPkgWidth.replace(',', '.'));
+      const pHei = Number(amazonPkgHeight.replace(',', '.'));
+      if (pLen > 0 && pWid > 0 && pHei > 0) {
+        extra.package_dimensions_cm = {
+          length: pLen,
+          width: pWid,
+          height: pHei,
+        };
+      }
+      if (Object.keys(extra).length > 0) {
+        req.extra_fields = extra;
       }
     }
     return req;
@@ -910,7 +1001,7 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        {(tpl.marketplace === 'mercadolivre' || tpl.marketplace === 'shopee') && tpl.category_id && (
+                        {tpl.category_id && (
                           <button
                             type="button"
                             onClick={() => void handleInspectCategoryAttrs(tpl.category_id!, tpl.marketplace)}
@@ -1456,6 +1547,154 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
               </div>
             )}
 
+            {/* Amazon BR-specific Brand, GTIN Exemption, Bullet Points & Package Dimensions */}
+            {marketplace === 'amazon' && (
+              <div className="space-y-4">
+                <fieldset className="space-y-3 rounded-xl border border-sky-200/80 bg-sky-50/40 p-3.5 dark:border-sky-500/25 dark:bg-sky-500/5">
+                  <legend className="px-1 text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Campos Amazon Brasil (SP-API)
+                  </legend>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-brand`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Marca (<code>brand</code>)
+                      </label>
+                      <p id={`${uid}-amz-brand-hint`} className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Use <strong>Genérico</strong> para peças 3D sem marca registrada no Brand Registry.
+                      </p>
+                      <input
+                        id={`${uid}-amz-brand`}
+                        name="amazon_brand"
+                        type="text"
+                        aria-describedby={`${uid}-amz-brand-hint`}
+                        value={amazonBrand}
+                        onChange={(e) => setAmazonBrand(e.target.value)}
+                        placeholder="Genérico"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-cond`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Condição do produto
+                      </label>
+                      <p className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Define <code>condition_type</code> no anúncio Amazon.
+                      </p>
+                      <select
+                        id={`${uid}-amz-cond`}
+                        name="amazon_condition"
+                        value={amazonCondition}
+                        onChange={(e) => setAmazonCondition(e.target.value as 'new' | 'used')}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      >
+                        <option value="new">Novo (new_new)</option>
+                        <option value="used">Usado (used_good)</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-2 pt-1">
+                    <input
+                      id={`${uid}-amz-gtin-exempt`}
+                      name="amazon_gtin_exemption"
+                      type="checkbox"
+                      checked={amazonGtinExemption}
+                      onChange={(e) => setAmazonGtinExemption(e.target.checked)}
+                      className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-sky-600"
+                    />
+                    <label htmlFor={`${uid}-amz-gtin-exempt`} className="text-xs text-slate-700 dark:text-slate-300">
+                      <strong className="block text-slate-900 dark:text-white">
+                        Declarar isenção de GTIN / EAN (<code>supplier_declared_has_product_identifier_exemption</code>)
+                      </strong>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Ative quando o produto de impressão 3D não possuir código de barras EAN e sua conta tiver isenção de GTIN aprovada na categoria.
+                      </span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label htmlFor={`${uid}-amz-bullets`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                      Tópicos do anúncio (<code>bullet_point</code> — 1 por linha, até 5)
+                    </label>
+                    <textarea
+                      id={`${uid}-amz-bullets`}
+                      name="amazon_bullet_points"
+                      rows={4}
+                      value={amazonBulletPoints}
+                      onChange={(e) => setAmazonBulletPoints(e.target.value)}
+                      placeholder={'Impressão 3D de alta precisão em PLA resistente\nDimensões aproximadas: 12 x 10 x 15 cm\nAcabamento artesanal pronto para uso ou presente'}
+                      className="w-full rounded-lg border border-slate-300 bg-white p-2.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-weight`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Peso emb. (g)
+                      </label>
+                      <input
+                        id={`${uid}-amz-weight`}
+                        name="amazon_pkg_weight"
+                        type="text"
+                        inputMode="decimal"
+                        value={amazonPkgWeightGrams}
+                        onChange={(e) => setAmazonPkgWeightGrams(e.target.value)}
+                        placeholder="250"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-len`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Comp. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-amz-len`}
+                        name="amazon_pkg_length"
+                        type="text"
+                        inputMode="decimal"
+                        value={amazonPkgLength}
+                        onChange={(e) => setAmazonPkgLength(e.target.value)}
+                        placeholder="20"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-wid`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Larg. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-amz-wid`}
+                        name="amazon_pkg_width"
+                        type="text"
+                        inputMode="decimal"
+                        value={amazonPkgWidth}
+                        onChange={(e) => setAmazonPkgWidth(e.target.value)}
+                        placeholder="15"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-amz-hei`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Alt. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-amz-hei`}
+                        name="amazon_pkg_height"
+                        type="text"
+                        inputMode="decimal"
+                        value={amazonPkgHeight}
+                        onChange={(e) => setAmazonPkgHeight(e.target.value)}
+                        placeholder="15"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                  </div>
+                </fieldset>
+              </div>
+            )}
+
             {/* Pictures */}
             <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-chumbo-800">
               <legend className="px-1 text-xs font-bold text-slate-700 dark:text-slate-300">
@@ -1484,19 +1723,17 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
                 >
                   Adicionar URL
                 </button>
-                {(marketplace === 'mercadolivre' || marketplace === 'shopee') && (
-                  <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 dark:bg-chumbo-800 dark:hover:bg-chumbo-700">
-                    <ImagePlus className="h-3.5 w-3.5" />
-                    <span>{busyAction === 'upload' ? 'Enviando...' : 'Subir arquivo'}</span>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      onChange={(e) => void handleUploadPicture(e)}
-                      disabled={busyAction === 'upload'}
-                      className="sr-only"
-                    />
-                  </label>
-                )}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-800 dark:bg-chumbo-800 dark:hover:bg-chumbo-700">
+                  <ImagePlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{busyAction === 'upload' ? 'Enviando...' : 'Subir arquivo'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => void handleUploadPicture(e)}
+                    disabled={busyAction === 'upload'}
+                    className="sr-only"
+                  />
+                </label>
               </div>
 
               {pictures.length > 0 && (

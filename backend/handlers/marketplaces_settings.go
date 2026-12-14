@@ -141,8 +141,10 @@ func providerDefaultMarketplace(provider string) string {
 	switch provider {
 	case "mercadolivre":
 		return "MLB"
-	case "amazon", "shopee":
+	case "shopee":
 		return "BR"
+	case "amazon":
+		return amazonDefaultMarketplaceID
 	default:
 		return ""
 	}
@@ -210,12 +212,18 @@ func (h *MarketplaceHandler) SaveMarketplaceAccount(c *gin.Context) {
 	if account.AccountName == "" {
 		account.AccountName = marketplaceLabel(provider)
 	}
-	if provider != mercadoLivreProvider || !account.IsConnected || strings.TrimSpace(account.SellerID) == "" {
-		account.SellerID = strings.TrimSpace(input.SellerID)
+	if incomingSellerID := strings.TrimSpace(input.SellerID); incomingSellerID != "" {
+		if provider != mercadoLivreProvider || !account.IsConnected || strings.TrimSpace(account.SellerID) == "" {
+			account.SellerID = incomingSellerID
+		}
 	}
-	account.ShopID = strings.TrimSpace(input.ShopID)
+	if incomingShopID := strings.TrimSpace(input.ShopID); incomingShopID != "" {
+		account.ShopID = incomingShopID
+	}
 	account.Marketplace = strings.TrimSpace(input.Marketplace)
-	if account.Marketplace == "" {
+	if provider == amazonProvider {
+		account.Marketplace = normalizeAmazonMarketplaceID(account.Marketplace)
+	} else if account.Marketplace == "" {
 		account.Marketplace = providerDefaultMarketplace(provider)
 	}
 	if strings.TrimSpace(input.AccessToken) != "" {
@@ -223,8 +231,9 @@ func (h *MarketplaceHandler) SaveMarketplaceAccount(c *gin.Context) {
 		account.IsConnected = true
 		account.SyncStatus = "connected"
 	}
-	if strings.TrimSpace(input.RefreshToken) != "" {
-		account.RefreshToken = strings.TrimSpace(input.RefreshToken)
+	newRefreshToken := strings.TrimSpace(input.RefreshToken)
+	if newRefreshToken != "" {
+		account.RefreshToken = newRefreshToken
 	}
 	account.IsActive = input.IsActive
 	account.SyncOrders = input.SyncOrders
@@ -241,6 +250,18 @@ func (h *MarketplaceHandler) SaveMarketplaceAccount(c *gin.Context) {
 	if err := database.DB.Save(&account).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Erro ao salvar conta de marketplace"})
 		return
+	}
+
+	// Amazon Self-Authorized LWA flow: when the seller supplies a fresh Refresh Token without
+	// a manual access token, immediately exchange it via LWA so the account becomes connected live.
+	if provider == amazonProvider && newRefreshToken != "" && strings.TrimSpace(input.AccessToken) == "" {
+		if err := h.refreshMarketplaceAccountToken(c.Request.Context(), &account, true); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error":   "Refresh Token salvo, mas falhou ao obter Access Token LWA da Amazon: " + err.Error(),
+				"account": account,
+			})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, account)
 }
@@ -261,6 +282,10 @@ func (h *MarketplaceHandler) StartMarketplaceOAuth(c *gin.Context) {
 	}
 	if provider == shopeeProvider {
 		h.startShopeeOAuth(c, tenantID, input.RedirectURI)
+		return
+	}
+	if provider == amazonProvider {
+		h.startAmazonOAuth(c, tenantID, input.RedirectURI)
 		return
 	}
 	redirectURI := strings.TrimSpace(input.RedirectURI)

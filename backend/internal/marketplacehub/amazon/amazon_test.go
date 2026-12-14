@@ -1,8 +1,15 @@
 package amazon
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"az3d-backend/internal/marketplacehub/compliance"
+	"az3d-backend/internal/marketplacehub/config"
 	"az3d-backend/internal/marketplacehub/domain"
 )
 
@@ -112,5 +119,269 @@ func TestSanitizeAndMergeAmazonTemplate(t *testing.T) {
 	}
 	if pics := ExtractImageLocations(attrs); len(pics) != 1 || pics[0] != "https://cdn.example.com/new.jpg" {
 		t.Errorf("pictures = %v", pics)
+	}
+}
+
+func TestMergeAmazonTemplate_BRFieldsAndGTINExemption(t *testing.T) {
+	tpl := domain.ListingTemplate{
+		ID:          "tpl_amz_br",
+		Marketplace: domain.MarketplaceAmazon,
+		ModelType:   "amazon_sp_api_2021_08_01",
+		SanitizedPayload: map[string]any{
+			"productType":  "HOME",
+			"requirements": "LISTING",
+			"attributes":   map[string]any{},
+		},
+	}
+	price := 49.90
+	qty := 10
+	payload, sku, desc := MergeTemplateWithRequest(tpl, domain.PublishProductRequest{
+		TemplateID:        tpl.ID,
+		SKU:               "AZ3D-VASO-01",
+		Title:             "Vaso Decorativo Impressão 3D PLA Moderno 15cm",
+		Price:             &price,
+		AvailableQuantity: &qty,
+		Description:       "Vaso minimalista produzido em impressão 3D com PLA biodegradável de alta qualidade.",
+		Pictures:          []domain.PictureInput{{Source: "https://cdn.az3d.test/vaso.jpg"}},
+		ExtraFields: map[string]any{
+			"brand":                "Genérico",
+			"gtin_exemption":       true,
+			"bullet_points":        []string{"Material PLA biodegradável", "Altura 15 cm"},
+			"package_weight_grams": 220.0,
+			"package_dimensions_cm": map[string]any{
+				"length": 18.0,
+				"width":  14.0,
+				"height": 16.0,
+			},
+		},
+	}, "A2Q3Y263D00KWC")
+
+	if sku != "AZ3D-VASO-01" {
+		t.Fatalf("sku = %q", sku)
+	}
+	attrs := payload["attributes"].(map[string]any)
+	if extractFirstAttrString(attrs, "brand") != "Genérico" {
+		t.Errorf("brand = %q, want Genérico", extractFirstAttrString(attrs, "brand"))
+	}
+	if !hasBoolAttr(attrs, "supplier_declared_has_product_identifier_exemption") {
+		t.Errorf("expected supplier_declared_has_product_identifier_exemption=true")
+	}
+	if countAttrEntries(attrs, "bullet_point") != 2 {
+		t.Errorf("bullet_point count = %d, want 2", countAttrEntries(attrs, "bullet_point"))
+	}
+
+	report := compliance.ValidatePayload(payload, desc, compliance.Context{
+		Marketplace: domain.MarketplaceAmazon,
+		ModelType:   "amazon_sp_api_2021_08_01",
+		SKU:         sku,
+	})
+	if !report.Passed {
+		t.Fatalf("expected compliance to pass with GTIN exemption, errors=%+v", report.Errors)
+	}
+	for _, w := range report.Warnings {
+		if w.Rule == "MISSING_GTIN" {
+			t.Errorf("unexpected MISSING_GTIN warning when gtin_exemption=true")
+		}
+	}
+}
+
+type fakeAmazonStore struct {
+	tok *domain.OAuthToken
+}
+
+func (f *fakeAmazonStore) Backend() string                                             { return "memory" }
+func (f *fakeAmazonStore) Close() error                                                { return nil }
+func (f *fakeAmazonStore) SaveOAuthState(_ context.Context, _ domain.OAuthState) error { return nil }
+func (f *fakeAmazonStore) ConsumeOAuthState(_ context.Context, _ string, _ domain.MarketplaceID) (*domain.OAuthState, error) {
+	return nil, nil
+}
+func (f *fakeAmazonStore) GetOAuthToken(_ context.Context, _ domain.MarketplaceID, _ string) (*domain.OAuthToken, error) {
+	return f.tok, nil
+}
+func (f *fakeAmazonStore) UpsertOAuthToken(_ context.Context, tok domain.OAuthToken) error {
+	cp := tok
+	f.tok = &cp
+	return nil
+}
+func (f *fakeAmazonStore) SaveTemplate(_ context.Context, _ domain.ListingTemplate) error { return nil }
+func (f *fakeAmazonStore) GetTemplate(_ context.Context, _ string) (*domain.ListingTemplate, error) {
+	return nil, nil
+}
+func (f *fakeAmazonStore) ListTemplates(_ context.Context, _ domain.MarketplaceID) ([]domain.ListingTemplate, error) {
+	return nil, nil
+}
+func (f *fakeAmazonStore) DeleteTemplate(_ context.Context, _ string) error            { return nil }
+func (f *fakeAmazonStore) SavePublishLog(_ context.Context, _ domain.PublishLog) error { return nil }
+func (f *fakeAmazonStore) ListPublishLogs(_ context.Context, _ domain.MarketplaceID, _ int) ([]domain.PublishLog, error) {
+	return nil, nil
+}
+
+func TestCollectStoreMetrics_AmazonLiveWithFinancesAndListings(t *testing.T) {
+	now := time.Now().UTC().Add(-24 * time.Hour).Format(time.RFC3339)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-amz-access-token") != "amz-live-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/sellers/v1/marketplaceParticipations":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload": []map[string]any{
+					{
+						"storeName": "AZ 3D Studio",
+						"marketplace": map[string]any{
+							"id":                  "A2Q3Y263D00KWC",
+							"countryCode":         "BR",
+							"defaultCurrencyCode": "BRL",
+						},
+						"participation": map[string]any{
+							"isParticipating":      true,
+							"hasSuspendedListings": false,
+						},
+					},
+				},
+			})
+		case "/listings/2021-08-01/items/A1SELLERBR":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"numberOfResults": 1,
+				"items": []map[string]any{
+					{
+						"sku": "AZ3D-01",
+						"summaries": []map[string]any{
+							{
+								"asin":        "B0AZ3D0001",
+								"productType": "HOME",
+								"itemName":    "Suporte Controle PS5 Impressão 3D PLA Preto",
+								"status":      []string{"BUYABLE"},
+								"mainImage":   map[string]any{"link": "https://cdn.example.com/1.jpg"},
+							},
+						},
+						"offers": []map[string]any{
+							{"price": map[string]any{"amount": 59.90}},
+						},
+						"fulfillmentAvailability": []map[string]any{
+							{"fulfillmentChannelCode": "DEFAULT", "quantity": 8},
+						},
+						"attributes": map[string]any{
+							"main_product_image_locator": []map[string]any{{"media_location": "https://cdn.example.com/1.jpg"}},
+							"bullet_point": []map[string]any{
+								{"value": "Tópico 1"},
+								{"value": "Tópico 2"},
+								{"value": "Tópico 3"},
+							},
+							"product_description": []map[string]any{{"value": "Descrição detalhada com mais de quarenta caracteres para o anúncio."}},
+						},
+					},
+				},
+			})
+		case "/orders/v0/orders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload": map[string]any{
+					"Orders": []map[string]any{
+						{
+							"AmazonOrderId":          "701-1234567-0000001",
+							"OrderStatus":            "Shipped",
+							"PurchaseDate":           now,
+							"FulfillmentChannel":     "MFN",
+							"NumberOfItemsShipped":   2,
+							"NumberOfItemsUnshipped": 0,
+							"OrderTotal":             map[string]any{"CurrencyCode": "BRL", "Amount": "119.80"},
+						},
+					},
+				},
+			})
+		case "/orders/v0/orders/701-1234567-0000001/orderItems":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload": map[string]any{
+					"OrderItems": []map[string]any{
+						{
+							"ASIN":            "B0AZ3D0001",
+							"SellerSKU":       "AZ3D-01",
+							"Title":           "Suporte Controle PS5 Impressão 3D PLA Preto",
+							"QuantityOrdered": 2,
+							"ItemPrice":       map[string]any{"CurrencyCode": "BRL", "Amount": "119.80"},
+						},
+					},
+				},
+			})
+		case "/finances/v0/orders/701-1234567-0000001/financialEvents":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"payload": map[string]any{
+					"FinancialEvents": map[string]any{
+						"ShipmentEventList": []map[string]any{
+							{
+								"ShipmentItemList": []map[string]any{
+									{
+										"ItemChargeList": []map[string]any{
+											{"ChargeType": "Principal", "ChargeAmount": map[string]any{"CurrencyAmount": 119.80}},
+										},
+										"ItemFeeList": []map[string]any{
+											{"FeeType": "Commission", "FeeAmount": map[string]any{"CurrencyAmount": -17.97}},
+											{"FeeType": "ShippingHB", "FeeAmount": map[string]any{"CurrencyAmount": -12.00}},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			})
+		case "/reports/2021-06-30/reports":
+			http.Error(w, "forbidden", http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	store := &fakeAmazonStore{
+		tok: &domain.OAuthToken{
+			Marketplace:  domain.MarketplaceAmazon,
+			AccountKey:   "tenant_1",
+			AccessToken:  "amz-live-token",
+			RefreshToken: "Atzr|test",
+			ExpiresAt:    time.Now().UTC().Add(time.Hour),
+			SellerID:     "A1SELLERBR",
+			SellerName:   "AZ 3D Studio",
+		},
+	}
+	prov := NewProvider(config.AmazonConfig{
+		ClientID:      "amzn1.application-oa2-client.test",
+		ClientSecret:  "secret",
+		MarketplaceID: "A2Q3Y263D00KWC",
+		APIBaseURL:    server.URL,
+	}, store, server.Client())
+
+	report, err := prov.CollectStoreMetrics(context.Background(), domain.StoreMetricsOptions{
+		AccountKey: "tenant_1",
+		Days:       30,
+		MaxItems:   50,
+	})
+	if err != nil {
+		t.Fatalf("CollectStoreMetrics failed: %v", err)
+	}
+	if report.Marketplace != domain.MarketplaceAmazon {
+		t.Errorf("marketplace = %q", report.Marketplace)
+	}
+	if report.Seller.Nickname != "AZ 3D Studio" {
+		t.Errorf("seller nickname = %q", report.Seller.Nickname)
+	}
+	if report.Sales.PaidOrders != 1 || report.Sales.UnitsSold != 2 {
+		t.Errorf("sales orders/units = %d/%d", report.Sales.PaidOrders, report.Sales.UnitsSold)
+	}
+	if report.Sales.GrossRevenue != 119.80 || report.Sales.TotalSaleFees != 17.97 || report.Sales.TotalShippingCost != 12.00 {
+		t.Errorf("unexpected financials: gross=%.2f fees=%.2f ship=%.2f", report.Sales.GrossRevenue, report.Sales.TotalSaleFees, report.Sales.TotalShippingCost)
+	}
+	if report.Sales.NetRevenue != 89.83 {
+		t.Errorf("net revenue = %.2f, want 89.83", report.Sales.NetRevenue)
+	}
+	if len(report.Items) != 1 || report.Items[0].PeriodRevenue != 119.80 || report.Items[0].PeriodSaleFees != 17.97 {
+		t.Errorf("unexpected items: %+v", report.Items)
+	}
+	if report.Catalog.TotalStockUnits != 8 || report.Catalog.InventoryRetailValue != 479.20 {
+		t.Errorf("unexpected catalog inventory totals: stock=%d retail=%.2f", report.Catalog.TotalStockUnits, report.Catalog.InventoryRetailValue)
+	}
+	if len(report.Recommendations) == 0 {
+		t.Errorf("expected recommendations to be populated")
 	}
 }

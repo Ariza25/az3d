@@ -17,6 +17,7 @@ var (
 	colNavy      = rgb{24, 42, 74}
 	colYellow    = rgb{255, 224, 27}
 	colShopee    = rgb{238, 77, 45}
+	colAmazon    = rgb{255, 153, 0}
 	colCardBg    = rgb{247, 249, 252}
 	colBorder    = rgb{220, 226, 235}
 	colText      = rgb{38, 46, 58}
@@ -82,6 +83,8 @@ func GenerateStoreMetricsPDF(r domain.StoreMetricsReport) ([]byte, error) {
 	switch r.Marketplace {
 	case domain.MarketplaceShopee:
 		drawSectionTitle(pdf, tr, "2. Saúde da Conta (Limites Oficiais Shopee Brasil)")
+	case domain.MarketplaceAmazon:
+		drawSectionTitle(pdf, tr, "2. Saúde da Conta (Limites Oficiais Amazon Brasil)")
 	case domain.MarketplaceAll:
 		drawSectionTitle(pdf, tr, "2. Saúde Consolidada das Contas (Multi-Marketplace)")
 	default:
@@ -159,10 +162,12 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	setFill(pdf, colNavy)
 	pdf.RoundedRect(x, y, w, h, 2.5, "1234", "F")
 
-	// Marketplace accent bar at bottom of banner (Yellow for ML, Orange-Red for Shopee, Blue for All)
+	// Marketplace accent bar at bottom of banner (Yellow for ML, Orange-Red for Shopee, Amber for Amazon, Blue for All)
 	accentBar := colYellow
 	if r.Marketplace == domain.MarketplaceShopee {
 		accentBar = colShopee
+	} else if r.Marketplace == domain.MarketplaceAmazon {
+		accentBar = colAmazon
 	} else if r.Marketplace == domain.MarketplaceAll {
 		accentBar = colBlue
 	}
@@ -182,6 +187,8 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	defaultRegion := "MLB"
 	if r.Marketplace == domain.MarketplaceShopee {
 		idLbl, regionLbl, defaultRegion = "Shop ID", "Região", "BR"
+	} else if r.Marketplace == domain.MarketplaceAmazon {
+		idLbl, regionLbl, defaultRegion = "Seller ID", "Marketplace", "BR"
 	} else if r.Marketplace == domain.MarketplaceAll {
 		idLbl, regionLbl, defaultRegion = "Canais", "Região", "BR"
 	}
@@ -201,7 +208,7 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	pdf.RoundedRect(pillX, pillY, pillW, pillH, 2.0, "1234", "F")
 
 	pillHeading := "REPUTAÇÃO"
-	if r.Marketplace == domain.MarketplaceShopee {
+	if r.Marketplace == domain.MarketplaceShopee || r.Marketplace == domain.MarketplaceAmazon {
 		pillHeading = "SAÚDE DA CONTA"
 	} else if r.Marketplace == domain.MarketplaceAll {
 		pillHeading = "CONSOLIDADO"
@@ -272,6 +279,8 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 	feeLine := fmt.Sprintf("Tarifas ML: %.1f%%", r.Sales.FeeSharePct)
 	if r.Marketplace == domain.MarketplaceShopee {
 		feeLine = fmt.Sprintf("Moeda: %s | Período: %dd", fallbackStr(r.Sales.CurrencyID, "BRL"), maxInt(r.PeriodDays, 30))
+	} else if r.Marketplace == domain.MarketplaceAmazon {
+		feeLine = fmt.Sprintf("Tarifas Amazon: %.1f%%", r.Sales.FeeSharePct)
 	}
 
 	cards := []struct {
@@ -373,6 +382,8 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 	netRevLabel := "REPASSE LÍQUIDO (ML)"
 	if r.Marketplace == domain.MarketplaceShopee {
 		netRevLabel = "REPASSE LÍQUIDO (SHOPEE)"
+	} else if r.Marketplace == domain.MarketplaceAmazon {
+		netRevLabel = "REPASSE LÍQUIDO (AMAZON)"
 	} else if r.Marketplace == domain.MarketplaceAll {
 		netRevLabel = "REPASSE LÍQUIDO (CANAIS)"
 	}
@@ -440,6 +451,7 @@ func drawKPICards(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsR
 func drawReputationSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetricsReport) {
 	s := r.Seller
 	isShopee := r.Marketplace == domain.MarketplaceShopee
+	isAmazon := r.Marketplace == domain.MarketplaceAmazon
 
 	y := pdf.GetY()
 	boxH := 34.0
@@ -463,6 +475,14 @@ func drawReputationSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.Stor
 			s.ShopRating,
 			s.PenaltyPoints,
 			s.ChatResponseRatePct,
+		)
+	} else if isAmazon {
+		salesSummary = fmt.Sprintf("Pedidos pagos (%dd): %s  |  Unidades: %s  |  Cancelados: %s  |  Status: %s",
+			maxInt(r.PeriodDays, 30),
+			formatInt(r.Sales.PaidOrders),
+			formatInt(r.Sales.UnitsSold),
+			formatInt(r.Sales.CanceledOrders),
+			fallbackStr(s.ReputationLabel, "Ideal"),
 		)
 	} else {
 		salesSummary = fmt.Sprintf("Vendas no período (%s): %s concluídas  |  Histórico total: %s concluídas, %s canceladas  |  Avaliações positivas: %.0f%%",
@@ -489,6 +509,12 @@ func drawReputationSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.Stor
 			{"Não Cumprimento (NFR)", s.ClaimsRate, s.ClaimsCount, 0.05, 0.10, 0.20},
 			{"Envio Atrasado (LSR)", s.DelayedHandlingRate, s.DelayedHandlingCount, 0.05, 0.10, 0.20},
 			{"Cancelamentos", s.CancellationsRate, s.CancellationsCount, 0.05, 0.10, 0.20},
+		}
+	} else if isAmazon {
+		gauges = []repGauge{
+			{"Defeito Pedido (ODR)", s.ClaimsRate, s.ClaimsCount, 0.005, 0.01, 0.04},
+			{"Envio Atrasado (LSR)", s.DelayedHandlingRate, s.DelayedHandlingCount, 0.02, 0.04, 0.10},
+			{"Pré-envio Cancel. (CR)", s.CancellationsRate, s.CancellationsCount, 0.015, 0.025, 0.08},
 		}
 	} else {
 		gauges = []repGauge{
@@ -559,6 +585,8 @@ func drawReputationSection(pdf *fpdf.Fpdf, tr func(string) string, r domain.Stor
 		setText(pdf, colMuted)
 		if isShopee {
 			pdf.CellFormat(colW, 3.8, tr(fmt.Sprintf("Padrão <= %.0f%% | Indicado <= %.0f%% [%s]", g.greenMax*100, g.leaderMax*100, statusTxt)), "", 0, "L", false, 0, "")
+		} else if isAmazon {
+			pdf.CellFormat(colW, 3.8, tr(fmt.Sprintf("Meta Amazon <= %.1f%% | Alerta <= %.1f%% [%s]", g.greenMax*100, g.leaderMax*100, statusTxt)), "", 0, "L", false, 0, "")
 		} else {
 			pdf.CellFormat(colW, 3.8, tr(fmt.Sprintf("Verde <= %.1f%% | Líder <= %.1f%% [%s]", g.greenMax*100, g.leaderMax*100, statusTxt)), "", 0, "L", false, 0, "")
 		}
@@ -640,6 +668,8 @@ func drawVisitsChart(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetri
 	barBaseCol := colBlue
 	if r.Marketplace == domain.MarketplaceShopee {
 		barBaseCol = colShopee
+	} else if r.Marketplace == domain.MarketplaceAmazon {
+		barBaseCol = colAmazon
 	}
 
 	for i, pt := range traffic.DailySeries {
@@ -696,6 +726,8 @@ func drawVisitsChart(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetri
 	setText(pdf, colMuted)
 	if r.Marketplace == domain.MarketplaceShopee {
 		pdf.CellFormat(162, 4.5, tr(fmt.Sprintf("Pedidos no gráfico: %s  |  Pico diário: %s  |  Média diária: %.1f  |  Views 30d itens: %s", formatInt(seriesSum), formatInt(maxV), seriesAvg, formatInt(traffic.TotalVisits))), "", 0, "R", false, 0, "")
+	} else if r.Marketplace == domain.MarketplaceAmazon && traffic.TotalVisits == 0 {
+		pdf.CellFormat(162, 4.5, tr(fmt.Sprintf("Pedidos no gráfico: %s  |  Pico diário: %s  |  Média diária: %.1f pedidos/dia", formatInt(seriesSum), formatInt(maxV), seriesAvg)), "", 0, "R", false, 0, "")
 	} else {
 		pdf.CellFormat(162, 4.5, tr(fmt.Sprintf("Total: %s visitas  |  Pico diário: %s  |  Linha âmbar = média diária (%.1f)", formatInt(traffic.TotalVisits), formatInt(maxV), traffic.AvgDailyVisits)), "", 0, "R", false, 0, "")
 	}
@@ -707,6 +739,7 @@ func drawCatalogAndQuestionsRow(pdf *fpdf.Fpdf, tr func(string) string, r domain
 	cat := r.Catalog
 	qs := r.Questions
 	isShopee := r.Marketplace == domain.MarketplaceShopee
+	isAmazon := r.Marketplace == domain.MarketplaceAmazon
 
 	y := pdf.GetY()
 	boxH := 52.0
@@ -728,6 +761,17 @@ func drawCatalogAndQuestionsRow(pdf *fpdf.Fpdf, tr func(string) string, r domain
 			{"Anúncios Banidos / Nota < 4,5", fmt.Sprintf("%d banidos | %d alerta nota", cat.ClosedItems, cat.WarningExposureCount)},
 			{"Sem GTIN (Código Universal)", fmt.Sprintf("%d de %d analisados", cat.MissingGTINCount, cat.AnalyzedItems)},
 			{"Frete Grátis (amostra)", fmt.Sprintf("%d de %d analisados", cat.FreeShippingCount, cat.AnalyzedItems)},
+			{"Qualidade (Prof. / Sat. / Bás.)", fmt.Sprintf("%d / %d / %d (Média: %.1f)", cat.QualityProfessionalCount, cat.QualitySatisfactoryCount, cat.QualityBasicCount, cat.AvgQualityScore)},
+			{"Estoque Crítico (<= 3 un.)", fmt.Sprintf("%d baixo | %d zerados ativos", cat.LowStockCount, cat.OutOfStockActiveCount)},
+			{"Galeria Fraca (< 4 fotos)", fmt.Sprintf("%d de %d analisados", cat.LowPictureCount, cat.AnalyzedItems)},
+		}
+	} else if isAmazon {
+		fbmCount := maxInt(cat.AnalyzedItems-cat.FulfillmentCount, 0)
+		rowsLeft = [][2]string{
+			{"Total / Ativos / Inativos", fmt.Sprintf("%d / %d / %d (Pend.: %d)", cat.TotalItems, cat.ActiveItems, cat.PausedItems, cat.UnderReviewItems)},
+			{"Pendências SP-API (Erros/Alertas)", fmt.Sprintf("%d erros | %d alertas", cat.UnhealthyExposureCount, cat.WarningExposureCount)},
+			{"Logística (FBA / FBM)", fmt.Sprintf("FBA: %d | FBM (Próprio): %d", cat.FulfillmentCount, fbmCount)},
+			{"Sem GTIN / Isenção", fmt.Sprintf("%d de %d analisados", cat.MissingGTINCount, cat.AnalyzedItems)},
 			{"Qualidade (Prof. / Sat. / Bás.)", fmt.Sprintf("%d / %d / %d (Média: %.1f)", cat.QualityProfessionalCount, cat.QualitySatisfactoryCount, cat.QualityBasicCount, cat.AvgQualityScore)},
 			{"Estoque Crítico (<= 3 un.)", fmt.Sprintf("%d baixo | %d zerados ativos", cat.LowStockCount, cat.OutOfStockActiveCount)},
 			{"Galeria Fraca (< 4 fotos)", fmt.Sprintf("%d de %d analisados", cat.LowPictureCount, cat.AnalyzedItems)},
@@ -778,6 +822,27 @@ func drawCatalogAndQuestionsRow(pdf *fpdf.Fpdf, tr func(string) string, r domain
 			{"Pontos de Penalidade", fmt.Sprintf("%d pts (alerta >= 3)", r.Seller.PenaltyPoints)},
 			{"Curtidas / Favoritos (itens)", formatInt(totalLikes)},
 			{"Avaliações de Clientes", formatInt(totalComments)},
+		}
+		ry := y + 9.5
+		for _, row := range rowsRight {
+			pdf.SetXY(rx+4, ry)
+			pdf.SetFont("Helvetica", "", 7.5)
+			setText(pdf, colMuted)
+			pdf.CellFormat(40, 5.5, tr(row[0]), "", 0, "L", false, 0, "")
+			pdf.SetFont("Helvetica", "B", 7.5)
+			setText(pdf, colText)
+			pdf.CellFormat(34, 5.5, tr(row[1]), "", 1, "R", false, 0, "")
+			ry += 6.2
+		}
+	} else if isAmazon {
+		pdf.CellFormat(rightW-8, 5, tr("Operação & Finanças Amazon BR"), "", 1, "L", false, 0, "")
+		rowsRight := [][2]string{
+			{"Pedidos Pagos no Período", formatInt(r.Sales.PaidOrders)},
+			{"Unidades Vendidas", formatInt(r.Sales.UnitsSold)},
+			{"Tarifas Amazon (Comissão)", formatBRL(r.Sales.TotalSaleFees)},
+			{"Frete / Logística", formatBRL(r.Sales.TotalShippingCost)},
+			{"Promoções / Descontos", formatBRL(r.Sales.TotalDiscounts)},
+			{"Repasse Líquido Estimado", formatBRL(r.Sales.NetRevenue)},
 		}
 		ry := y + 9.5
 		for _, row := range rowsRight {

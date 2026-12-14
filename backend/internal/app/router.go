@@ -70,6 +70,7 @@ func registerPublicRoutes(api *gin.RouterGroup, h *Handlers) {
 	api.GET("/payments/mercadopago/oauth/callback", h.MercadoPago.OAuthCallback)
 	api.GET("/marketplaces/mercadolivre/oauth/callback", h.Marketplace.MercadoLivreOAuthCallback)
 	api.GET("/marketplaces/shopee/oauth/callback", h.Marketplace.ShopeeOAuthCallback)
+	api.GET("/marketplaces/amazon/oauth/callback", h.Marketplace.AmazonOAuthCallback)
 	api.GET("/orders/:id/payment-status", h.Order.GetOrderPaymentStatus)
 }
 
@@ -226,6 +227,10 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 			hub.GET("/amazon/listings/:sku", h.MarketplaceHub.AmazonGetListing)
 			hub.GET("/amazon/catalog/:asin", h.MarketplaceHub.AmazonGetCatalog)
 			hub.GET("/amazon/product-types/:type", h.MarketplaceHub.AmazonProductTypeDefinition)
+			hub.POST("/amazon/pictures/upload", h.MarketplaceHub.AmazonUploadPicture)
+			hub.GET("/amazon/metrics/overview", h.MarketplaceHub.AmazonMetricsOverview)
+			hub.GET("/amazon/metrics/report.pdf", h.MarketplaceHub.AmazonMetricsReportPDF)
+			hub.POST("/amazon/metrics/report.pdf", h.MarketplaceHub.AmazonRenderMetricsPDF)
 		}
 
 		admin.GET("/carrier-accounts", h.Carrier.GetCarrierAccounts)

@@ -287,6 +287,7 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 		discount float64
 	}
 	perItem := make(map[string]*itemAgg)
+	perSKU := make(map[string]*itemAgg)
 
 	s := &report.Sales
 	s.PeriodOrders = len(extOrders)
@@ -344,6 +345,7 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 		}
 
 		seenInOrder := make(map[string]bool)
+		seenSKUInOrder := make(map[string]bool)
 		for _, it := range o.Items {
 			qty := it.Quantity
 			if qty <= 0 {
@@ -351,7 +353,8 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 			}
 			s.UnitsSold += qty
 			extID := strings.TrimSpace(it.ExternalItemID)
-			if extID == "" {
+			extSKU := strings.ToLower(strings.TrimSpace(it.ExternalSKU))
+			if extID == "" && extSKU == "" {
 				continue
 			}
 			g := it.GrossAmount
@@ -374,20 +377,38 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 			}
 			ship := o.ShippingCost * share
 
-			agg, ok := perItem[extID]
-			if !ok {
-				agg = &itemAgg{}
-				perItem[extID] = agg
+			if extID != "" {
+				agg, ok := perItem[extID]
+				if !ok {
+					agg = &itemAgg{}
+					perItem[extID] = agg
+				}
+				if !seenInOrder[extID] {
+					agg.orders++
+					seenInOrder[extID] = true
+				}
+				agg.units += qty
+				agg.revenue += g
+				agg.fees += fee
+				agg.shipping += ship
+				agg.discount += disc
 			}
-			if !seenInOrder[extID] {
-				agg.orders++
-				seenInOrder[extID] = true
+			if extSKU != "" {
+				agg, ok := perSKU[extSKU]
+				if !ok {
+					agg = &itemAgg{}
+					perSKU[extSKU] = agg
+				}
+				if !seenSKUInOrder[extSKU] {
+					agg.orders++
+					seenSKUInOrder[extSKU] = true
+				}
+				agg.units += qty
+				agg.revenue += g
+				agg.fees += fee
+				agg.shipping += ship
+				agg.discount += disc
 			}
-			agg.units += qty
-			agg.revenue += g
-			agg.fees += fee
-			agg.shipping += ship
-			agg.discount += disc
 		}
 	}
 
@@ -398,7 +419,11 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 
 	for i := range report.Items {
 		it := &report.Items[i]
-		if agg, ok := perItem[it.ID]; ok {
+		agg, ok := perItem[it.ID]
+		if !ok && strings.TrimSpace(it.SellerSKU) != "" {
+			agg, ok = perSKU[strings.ToLower(strings.TrimSpace(it.SellerSKU))]
+		}
+		if ok {
 			it.PeriodOrders = agg.orders
 			it.PeriodUnits = agg.units
 			it.PeriodRevenue = roundHubMoney(agg.revenue)
