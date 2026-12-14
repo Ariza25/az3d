@@ -58,9 +58,29 @@ export const getUploadHeaders = (tenantId?: number) => {
 export const extractApiErrorMessage = (body: unknown, response: Response, fallbackMessage: string): string => {
   if (body && typeof body === 'object') {
     const obj = body as Record<string, unknown>;
-    if (typeof obj.error === 'string' && obj.error.trim()) return obj.error.trim();
-    if (typeof obj.message === 'string' && obj.message.trim()) return obj.message.trim();
-    if (typeof obj.msg === 'string' && obj.msg.trim()) return obj.msg.trim();
+    const detailSuffix = (() => {
+      const details = obj.details;
+      if (!details) return '';
+      if (typeof details === 'string' && details.trim()) return ` — ${details.trim()}`;
+      if (typeof details === 'object') {
+        const dObj = details as Record<string, unknown>;
+        if (Array.isArray(dObj.errors) && dObj.errors.length > 0) {
+          const msgs = dObj.errors
+            .slice(0, 3)
+            .map((e: unknown) => (typeof e === 'string' ? e : (e as any)?.message || JSON.stringify(e)))
+            .filter(Boolean);
+          if (msgs.length > 0) return ` (${msgs.join('; ')})`;
+        }
+        if (typeof dObj.message === 'string' && dObj.message.trim()) {
+          return ` (${dObj.message.trim()})`;
+        }
+      }
+      return '';
+    })();
+
+    if (typeof obj.error === 'string' && obj.error.trim()) return `${obj.error.trim()}${detailSuffix}`;
+    if (typeof obj.message === 'string' && obj.message.trim()) return `${obj.message.trim()}${detailSuffix}`;
+    if (typeof obj.msg === 'string' && obj.msg.trim()) return `${obj.msg.trim()}${detailSuffix}`;
     if (Array.isArray(obj.errors) && obj.errors.length > 0) {
       return obj.errors
         .map((e: unknown) => typeof e === 'string' ? e : (e as any)?.message || JSON.stringify(e))

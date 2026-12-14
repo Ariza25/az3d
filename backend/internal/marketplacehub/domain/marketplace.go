@@ -119,6 +119,17 @@ type SaleTermInput struct {
 	ValueName string `json:"value_name,omitempty"`
 }
 
+// VariationInput represents a variation option (e.g., color) attached to a listing
+// via marketplace variation APIs such as Shopee POST /api/v2/product/init_tier_variation.
+type VariationInput struct {
+	Name        string   `json:"name"`
+	SKU         string   `json:"sku,omitempty"`
+	Price       *float64 `json:"price,omitempty"`
+	Stock       *int     `json:"stock,omitempty"`
+	ImageID     string   `json:"image_id,omitempty"`
+	ImageSource string   `json:"image_source,omitempty"`
+}
+
 // ImportFromReferenceRequest imports a live listing by URL or ID as a template.
 type ImportFromReferenceRequest struct {
 	Marketplace MarketplaceID `json:"marketplace"`
@@ -152,12 +163,15 @@ type PublishProductRequest struct {
 	AvailableQuantity          *int             `json:"available_quantity,omitempty"`
 	ListingTypeID              string           `json:"listing_type_id,omitempty"`
 	Condition                  string           `json:"condition,omitempty"`
+	ItemStatus                 string           `json:"item_status,omitempty"`
 	SKU                        string           `json:"sku,omitempty"`
 	GTIN                       string           `json:"gtin,omitempty"`
 	Description                string           `json:"description,omitempty"`
 	Pictures                   []PictureInput   `json:"pictures,omitempty"`
 	Attributes                 []AttributeInput `json:"attributes,omitempty"`
 	SaleTerms                  []SaleTermInput  `json:"sale_terms,omitempty"`
+	VariationTierName          string           `json:"variation_tier_name,omitempty"`
+	Variations                 []VariationInput `json:"variations,omitempty"`
 	Shipping                   map[string]any   `json:"shipping,omitempty"`
 	ExtraFields                map[string]any   `json:"extra_fields,omitempty"`
 	SkipRemoteValidate         bool             `json:"skip_remote_validate,omitempty"`
@@ -215,6 +229,9 @@ type PublishResult struct {
 	Permalink          string           `json:"permalink,omitempty"`
 	DescriptionApplied bool             `json:"description_applied"`
 	DescriptionError   string           `json:"description_error,omitempty"`
+	VariationsApplied  bool             `json:"variations_applied,omitempty"`
+	VariationsCount    int              `json:"variations_count,omitempty"`
+	VariationsError    string           `json:"variations_error,omitempty"`
 	Compliance         ComplianceReport `json:"compliance"`
 	PayloadSent        map[string]any   `json:"payload_sent"`
 	RawResponse        any              `json:"raw_response,omitempty"`

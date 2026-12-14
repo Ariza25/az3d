@@ -82,7 +82,18 @@ func (p *Provider) ImportTemplateFromReference(ctx context.Context, req domain.I
 		return domain.ListingTemplate{}, err
 	}
 
+	var modelListRaw map[string]any
+	if boolOrDefault(rawItem["has_model"], false) {
+		p.HydrateItemsWithModelInfo(ctx, accountKey, []map[string]any{rawItem})
+		if ml, mlErr := p.GetModelListRaw(ctx, accountKey, parsed.ItemID); mlErr == nil && ml != nil {
+			modelListRaw = ml
+		}
+	}
+
 	sanitized, meta := SanitizeListing(rawItem)
+	if modelListRaw != nil {
+		meta["template_models"] = modelListRaw
+	}
 	var catIDStr string
 	if catID, ok := asInt64(sanitized["category_id"]); ok && catID > 0 {
 		catIDStr = strconv.FormatInt(catID, 10)
@@ -238,10 +249,19 @@ func (p *Provider) ValidateListing(ctx context.Context, tpl domain.ListingTempla
 	return res, nil
 }
 
-// PublishListing enforces Shopee guidelines and creates the listing via POST /api/v2/product/add_item.
+// PublishListing enforces Shopee guidelines, auto-uploads any external picture URLs to Shopee Media Space,
+// creates the listing via POST /api/v2/product/add_item, and optionally attaches variations via init_tier_variation.
 func (p *Provider) PublishListing(ctx context.Context, tpl domain.ListingTemplate, req domain.PublishProductRequest) (domain.PublishResult, error) {
 	accountKey := firstNonEmpty(req.AccountKey, tpl.AccountKey, "default")
-	prepared, err := p.PrepareListing(ctx, tpl, req)
+
+	// Resolve any external HTTP(S) picture URLs into Shopee Media Space image_ids before compliance & add_item.
+	resolvedReq, err := p.resolveExternalImages(ctx, accountKey, req)
+	if err != nil {
+		p.recordLog(ctx, accountKey, tpl.ID, "publish", "failed", "", "", req, nil, err.Error())
+		return domain.PublishResult{}, err
+	}
+
+	prepared, err := p.PrepareListing(ctx, tpl, resolvedReq)
 	if err != nil {
 		return domain.PublishResult{}, err
 	}
@@ -272,8 +292,10 @@ func (p *Provider) PublishListing(ctx context.Context, tpl domain.ListingTemplat
 
 	root, _ := addResp.JSON.(map[string]any)
 	respObj, _ := root["response"].(map[string]any)
+	var itemID int64
 	var itemIDStr string
 	if id, ok := asInt64(respObj["item_id"]); ok && id > 0 {
+		itemID = id
 		itemIDStr = strconv.FormatInt(id, 10)
 	}
 	var permalink string
@@ -281,7 +303,40 @@ func (p *Provider) PublishListing(ctx context.Context, tpl domain.ListingTemplat
 		permalink = fmt.Sprintf("https://shopee.com.br/product/%s/%s", st.SellerID, itemIDStr)
 	}
 
-	logID := p.recordLog(ctx, accountKey, tpl.ID, "publish", "success", itemIDStr, permalink, prepared.Payload, addResp.JSON, "")
+	rawResult := addResp.JSON
+	variationsApplied := false
+	variationsCount := 0
+	variationsErr := ""
+
+	if itemID > 0 && len(resolvedReq.Variations) > 0 {
+		fallbackPrice, _ := asFloat(prepared.Payload["original_price"])
+		fallbackStock := 1
+		if ss, ok := prepared.Payload["seller_stock"].([]map[string]any); ok && len(ss) > 0 {
+			if stVal, ok := asInt(ss[0]["stock"]); ok && stVal > 0 {
+				fallbackStock = stVal
+			}
+		} else if ssAny, ok := prepared.Payload["seller_stock"].([]any); ok && len(ssAny) > 0 {
+			if fm, ok := ssAny[0].(map[string]any); ok {
+				if stVal, ok := asInt(fm["stock"]); ok && stVal > 0 {
+					fallbackStock = stVal
+				}
+			}
+		}
+
+		varResp, vErr := p.ApplyItemVariations(ctx, accountKey, itemID, resolvedReq.VariationTierName, fallbackPrice, fallbackStock, resolvedReq.Variations)
+		if vErr != nil {
+			variationsErr = vErr.Error()
+		} else {
+			variationsApplied = true
+			variationsCount = len(resolvedReq.Variations)
+		}
+		rawResult = map[string]any{
+			"add_item":            addResp.JSON,
+			"init_tier_variation": varResp,
+		}
+	}
+
+	logID := p.recordLog(ctx, accountKey, tpl.ID, "publish", "success", itemIDStr, permalink, prepared.Payload, rawResult, variationsErr)
 	return domain.PublishResult{
 		LogID:              logID,
 		Marketplace:        domain.MarketplaceShopee,
@@ -290,10 +345,178 @@ func (p *Provider) PublishListing(ctx context.Context, tpl domain.ListingTemplat
 		ExternalItemID:     itemIDStr,
 		Permalink:          permalink,
 		DescriptionApplied: prepared.Description != "",
+		VariationsApplied:  variationsApplied,
+		VariationsCount:    variationsCount,
+		VariationsError:    variationsErr,
 		Compliance:         prepared.Compliance,
 		PayloadSent:        prepared.Payload,
-		RawResponse:        addResp.JSON,
+		RawResponse:        rawResult,
 	}, nil
+}
+
+func (p *Provider) resolveExternalImages(ctx context.Context, accountKey string, req domain.PublishProductRequest) (domain.PublishProductRequest, error) {
+	out := req
+	if len(req.Pictures) > 0 {
+		pics := make([]domain.PictureInput, len(req.Pictures))
+		copy(pics, req.Pictures)
+		for i, pic := range pics {
+			if strings.TrimSpace(pic.ID) == "" && isHTTPURL(pic.Source) {
+				imgID, err := p.UploadImageFromURL(ctx, accountKey, pic.Source)
+				if err != nil {
+					return out, err
+				}
+				pics[i] = domain.PictureInput{ID: imgID}
+			}
+		}
+		out.Pictures = pics
+	}
+	if len(req.Variations) > 0 {
+		vars := make([]domain.VariationInput, len(req.Variations))
+		copy(vars, req.Variations)
+		for i, v := range vars {
+			if strings.TrimSpace(v.ImageID) == "" && isHTTPURL(v.ImageSource) {
+				imgID, err := p.UploadImageFromURL(ctx, accountKey, v.ImageSource)
+				if err != nil {
+					return out, err
+				}
+				vars[i].ImageID = imgID
+				vars[i].ImageSource = ""
+			}
+		}
+		out.Variations = vars
+	}
+	return out, nil
+}
+
+// ApplyItemVariations initializes single-tier variations (e.g., colors) on an existing Shopee item
+// via POST /api/v2/product/init_tier_variation, falling back to standardise_tier_variation if required.
+func (p *Provider) ApplyItemVariations(ctx context.Context, accountKey string, itemID int64, tierName string, fallbackPrice float64, fallbackStock int, variations []domain.VariationInput) (any, error) {
+	if itemID <= 0 {
+		return nil, domain.NewBadRequest("INVALID_ITEM_ID", "item_id da Shopee inválido para aplicar variações.", nil)
+	}
+	cleaned := make([]domain.VariationInput, 0, len(variations))
+	for _, v := range variations {
+		name := strings.TrimSpace(v.Name)
+		if name == "" {
+			continue
+		}
+		v.Name = name
+		if strings.TrimSpace(v.ImageID) == "" && isHTTPURL(v.ImageSource) {
+			imgID, err := p.UploadImageFromURL(ctx, accountKey, v.ImageSource)
+			if err != nil {
+				return nil, err
+			}
+			v.ImageID = imgID
+		}
+		cleaned = append(cleaned, v)
+	}
+	if len(cleaned) == 0 {
+		return nil, domain.NewBadRequest("EMPTY_VARIATIONS", "Informe ao menos uma opção de variação válida.", nil)
+	}
+
+	tierName = firstNonEmpty(tierName, "Cor")
+	if fallbackStock < 1 {
+		fallbackStock = 1
+	}
+
+	// Shopee requires either ALL options in tier 0 to have an image or NONE of them.
+	allHaveImages := true
+	for _, v := range cleaned {
+		if strings.TrimSpace(v.ImageID) == "" {
+			allHaveImages = false
+			break
+		}
+	}
+
+	optionList := make([]map[string]any, 0, len(cleaned))
+	stdOptionList := make([]map[string]any, 0, len(cleaned))
+	models := make([]map[string]any, 0, len(cleaned))
+
+	for i, v := range cleaned {
+		opt := map[string]any{"option": v.Name}
+		stdOpt := map[string]any{
+			"variation_option_id":   0,
+			"variation_option_name": v.Name,
+		}
+		if allHaveImages {
+			opt["image"] = map[string]any{"image_id": strings.TrimSpace(v.ImageID)}
+			stdOpt["image_id"] = strings.TrimSpace(v.ImageID)
+		}
+		optionList = append(optionList, opt)
+		stdOptionList = append(stdOptionList, stdOpt)
+
+		price := fallbackPrice
+		if v.Price != nil && *v.Price > 0 {
+			price = *v.Price
+		}
+		stock := fallbackStock
+		if v.Stock != nil && *v.Stock >= 0 {
+			stock = *v.Stock
+		}
+		m := map[string]any{
+			"tier_index":     []int{i},
+			"original_price": price,
+			"seller_stock":   []map[string]any{{"stock": stock}},
+		}
+		if sku := strings.TrimSpace(v.SKU); sku != "" {
+			m["model_sku"] = sku
+		}
+		models = append(models, m)
+	}
+
+	classicPayload := map[string]any{
+		"item_id": itemID,
+		"tier_variation": []map[string]any{
+			{
+				"name":        tierName,
+				"option_list": optionList,
+			},
+		},
+		"model": models,
+	}
+
+	res, err := p.InitTierVariation(ctx, accountKey, classicPayload)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode >= 200 && res.StatusCode < 300 && res.ShopeeErr == "" {
+		return res.JSON, nil
+	}
+
+	// Retry once with standardise_tier_variation if the category enforces Shopee's standardized schema.
+	errLower := strings.ToLower(res.ShopeeErr + " " + res.ShopeeMsg)
+	if strings.Contains(errLower, "standardise") || strings.Contains(errLower, "standard") {
+		stdPayload := map[string]any{
+			"item_id": itemID,
+			"standardise_tier_variation": []map[string]any{
+				{
+					"variation_id":          0,
+					"variation_name":        tierName,
+					"variation_option_list": stdOptionList,
+				},
+			},
+			"model": models,
+		}
+		res2, err2 := p.InitTierVariation(ctx, accountKey, stdPayload)
+		if err2 == nil && res2.StatusCode >= 200 && res2.StatusCode < 300 && res2.ShopeeErr == "" {
+			return res2.JSON, nil
+		}
+		if res2 != nil {
+			res = res2
+		}
+	}
+
+	return res.JSON, domain.NewUpstreamError(
+		domain.MarketplaceShopee,
+		res.StatusCode,
+		fmt.Sprintf("A Shopee recusou a inicialização das variações (%s: %s).", res.ShopeeErr, res.ShopeeMsg),
+		res.JSON,
+	)
+}
+
+func isHTTPURL(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
 func (p *Provider) recordLog(ctx context.Context, accountKey, templateID, action, status, externalID, permalink string, reqObj, respObj any, errMsg string) string {

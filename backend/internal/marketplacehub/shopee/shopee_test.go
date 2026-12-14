@@ -803,3 +803,275 @@ func TestRunAutoBoost_SkipsWaitWhenCooldownAboveThreshold(t *testing.T) {
 		t.Fatalf("status = %q, want cooldown", res.Status)
 	}
 }
+
+func TestSanitizeShopeeListing_PreservesBRTaxPreOrderExtendedDescAndSummaryStock(t *testing.T) {
+	rawEnvelope := map[string]any{
+		"response": map[string]any{
+			"item_list": []any{
+				map[string]any{
+					"item_id":          float64(58271552758),
+					"item_name":        "Vaso Cachepot Fofinho Meditando",
+					"description_type": "extended",
+					"description_info": map[string]any{
+						"extended_description": map[string]any{
+							"field_list": []any{
+								map[string]any{"field_type": "text", "text": "Linha 1 do vaso decorativo."},
+								map[string]any{"field_type": "text", "text": "Dimensões: 6,7 x 8,2 x 8,2 cm."},
+							},
+						},
+					},
+					"category_id": float64(101161),
+					"weight":      "0.2",
+					"dimension": map[string]any{
+						"package_height": float64(20),
+						"package_length": float64(20),
+						"package_width":  float64(20),
+					},
+					"brand": map[string]any{
+						"brand_id":            float64(0),
+						"original_brand_name": "NoBrand",
+					},
+					"pre_order": map[string]any{
+						"is_pre_order": false,
+						"days_to_ship": float64(2),
+					},
+					"tax_info": map[string]any{
+						"ncm":             "39269090",
+						"csosn":           "400",
+						"same_state_cfop": "5102",
+						"diff_state_cfop": "6102",
+						"measure_unit":    "UN",
+						"origin":          "0",
+						"operation_type":  "2",
+						"pis_cofins_cst":  "49",
+						"cest":            "", // empty string must be stripped
+					},
+					"price_info": []any{
+						map[string]any{"original_price": 29.90, "current_price": 25.90},
+					},
+					"stock_info_v2": map[string]any{
+						"summary_info": map[string]any{"total_available_stock": float64(43)},
+					},
+					"logistic_info": []any{
+						map[string]any{"logistic_id": float64(91003), "enabled": true, "is_free": false},
+						map[string]any{"logistic_id": float64(90024), "enabled": true, "is_free": false},
+					},
+					"attribute_list": []any{
+						map[string]any{
+							"attribute_id": float64(100942),
+							"attribute_value_list": []any{
+								map[string]any{"value_id": float64(0), "original_value_name": "6,7 x 8,2 x 8,2"},
+							},
+						},
+						map[string]any{
+							"attribute_id": float64(101029),
+							"attribute_value_list": []any{
+								map[string]any{"value_id": float64(0), "original_value_name": "200", "value_unit": "ML"},
+							},
+						},
+					},
+					"image": map[string]any{
+						"image_id_list": []any{"img_old_1"},
+						"image_ratio":   "1:1",
+					},
+				},
+			},
+		},
+	}
+
+	sanitized, _ := SanitizeListing(rawEnvelope)
+	if sanitized["description_type"] != "normal" {
+		t.Fatalf("description_type = %v, want normal", sanitized["description_type"])
+	}
+	if desc := asString(sanitized["description"]); desc != "Linha 1 do vaso decorativo.\nDimensões: 6,7 x 8,2 x 8,2 cm." {
+		t.Fatalf("unexpected extracted extended description: %q", desc)
+	}
+	tax, ok := sanitized["tax_info"].(map[string]any)
+	if !ok || tax["ncm"] != "39269090" || tax["csosn"] != "400" {
+		t.Fatalf("expected BR tax_info preserved, got: %#v", sanitized["tax_info"])
+	}
+	if _, hasEmpty := tax["cest"]; hasEmpty {
+		t.Fatalf("empty tax_info fields should be stripped, got: %#v", tax)
+	}
+	if preOrder, ok := sanitized["pre_order"].(map[string]any); !ok || preOrder["days_to_ship"] != 2 {
+		t.Fatalf("expected pre_order preserved, got: %#v", sanitized["pre_order"])
+	}
+	if ss, ok := sanitized["seller_stock"].([]map[string]any); !ok || len(ss) != 1 || ss[0]["stock"] != 43 {
+		t.Fatalf("expected seller_stock=43 from summary_info, got: %#v", sanitized["seller_stock"])
+	}
+
+	// Merge request with ItemStatus=UNLIST, custom attribute override preserving value_unit, and variation fallback price.
+	tpl := domain.ListingTemplate{
+		ID:               "tpl_sh_vaso",
+		Marketplace:      domain.MarketplaceShopee,
+		ModelType:        "shopee_v2",
+		Description:      asString(sanitized["description"]),
+		SanitizedPayload: sanitized,
+	}
+	vPrice := 30.90
+	vStock := 10
+	merged, _ := MergeTemplateWithRequest(tpl, domain.PublishProductRequest{
+		TemplateID: tpl.ID,
+		Title:      "Vaso Cachepot Fofinho Gamer 3D",
+		ItemStatus: "UNLIST",
+		Pictures:   []domain.PictureInput{{ID: "img_new_1"}},
+		Attributes: []domain.AttributeInput{
+			{ID: "100942", ValueName: "6,0 x 8,8 x 8,8"},
+			{ID: "101029", ValueName: "250"},
+		},
+		Variations: []domain.VariationInput{
+			{Name: "Preto", SKU: "VASO-GAM-PRE", Price: &vPrice, Stock: &vStock, ImageID: "img_new_1"},
+		},
+	})
+	if merged["item_status"] != "UNLIST" {
+		t.Fatalf("item_status = %v, want UNLIST", merged["item_status"])
+	}
+	if imgMap, ok := merged["image"].(map[string]any); !ok || imgMap["image_ratio"] != "1:1" {
+		t.Fatalf("expected image_ratio preserved on picture replacement, got: %#v", merged["image"])
+	}
+	attrList := toMapSlice(merged["attribute_list"])
+	foundDim := false
+	foundUnit := false
+	for _, a := range attrList {
+		id, _ := asInt64(a["attribute_id"])
+		vals := toMapSlice(a["attribute_value_list"])
+		if id == 100942 && len(vals) == 1 && vals[0]["original_value_name"] == "6,0 x 8,8 x 8,8" && vals[0]["value_id"] == int64(0) {
+			foundDim = true
+		}
+		if id == 101029 && len(vals) == 1 && vals[0]["original_value_name"] == "250" && vals[0]["value_unit"] == "ML" {
+			foundUnit = true
+		}
+	}
+	if !foundDim || !foundUnit {
+		t.Fatalf("attribute merge did not default value_id=0 or preserve value_unit: %#v", attrList)
+	}
+}
+
+func TestShopeePublishListing_AutoUploadAndVariationsWithFallback(t *testing.T) {
+	var addItemBody map[string]any
+	var initBodies []map[string]any
+	uploadCount := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cdn/preto.jpg":
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte("fake-jpeg-bytes"))
+		case "/api/v2/media_space/upload_image":
+			uploadCount++
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"image_info": map[string]any{
+						"image_id": "sg-uploaded-1",
+					},
+				},
+			})
+		case "/api/v2/product/add_item":
+			_ = json.NewDecoder(r.Body).Decode(&addItemBody)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": "",
+				"response": map[string]any{
+					"item_id": int64(9900112233),
+				},
+			})
+		case "/api/v2/product/init_tier_variation":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			initBodies = append(initBodies, body)
+			w.Header().Set("Content-Type", "application/json")
+			if len(initBodies) == 1 {
+				// Simulate category enforcing standardise_tier_variation
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":   "product.error_param",
+					"message": "Please use standardise_tier_variation for this category",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    "",
+				"response": map[string]any{"item_id": int64(9900112233)},
+			})
+		default:
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	st := &mockShopeeStore{
+		tok: &domain.OAuthToken{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  "tenant_2",
+			AccessToken: "tok_test",
+			SellerID:    "1920792583",
+			ExpiresAt:   time.Now().Add(2 * time.Hour),
+		},
+	}
+	p := NewProvider(config.ShopeeConfig{
+		PartnerID:  "123456",
+		PartnerKey: "secretkey",
+		APIBaseURL: srv.URL,
+	}, st, srv.Client())
+
+	tpl := domain.ListingTemplate{
+		ID:          "tpl_sh_base",
+		Marketplace: domain.MarketplaceShopee,
+		AccountKey:  "tenant_2",
+		ModelType:   "shopee_v2",
+		SanitizedPayload: map[string]any{
+			"category_id":    int64(101161),
+			"weight":         0.2,
+			"dimension":      map[string]any{"package_height": 20, "package_length": 20, "package_width": 20},
+			"logistic_info":  []map[string]any{{"logistic_id": int64(91003), "enabled": true, "is_free": false}},
+			"brand":          map[string]any{"brand_id": int64(0), "original_brand_name": "NoBrand"},
+			"condition":      "NEW",
+			"original_price": 29.90,
+			"seller_stock":   []map[string]any{{"stock": 10}},
+			"tax_info":       map[string]any{"ncm": "39269090", "csosn": "400"},
+		},
+	}
+
+	price := 30.90
+	stock := 10
+	res, err := p.PublishListing(context.Background(), tpl, domain.PublishProductRequest{
+		AccountKey:        "tenant_2",
+		TemplateID:        tpl.ID,
+		Title:             "Vaso Cachepot Fofinho Gamer Para Suculentas",
+		Description:       "Vaso decorativo gamer impresso em 3D em PLA de alta qualidade.",
+		Price:             &price,
+		AvailableQuantity: &stock,
+		ItemStatus:        "UNLIST",
+		Pictures:          []domain.PictureInput{{Source: srv.URL + "/cdn/preto.jpg"}},
+		VariationTierName: "Cor",
+		Variations: []domain.VariationInput{
+			{Name: "Preto", SKU: "VASO-GAM-PRE", Price: &price, Stock: &stock, ImageID: "sg-uploaded-1"},
+			{Name: "Branco", SKU: "VASO-GAM-BRA", Price: &price, Stock: &stock, ImageID: "sg-branco-2"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("PublishListing failed: %v", err)
+	}
+	if uploadCount != 1 {
+		t.Fatalf("uploadCount = %d, want 1", uploadCount)
+	}
+	if !res.Published || res.ExternalItemID != "9900112233" {
+		t.Fatalf("unexpected publish result: %+v", res)
+	}
+	if addItemBody["item_status"] != "UNLIST" {
+		t.Fatalf("add_item item_status = %v, want UNLIST", addItemBody["item_status"])
+	}
+	if !res.VariationsApplied || res.VariationsCount != 2 || res.VariationsError != "" {
+		t.Fatalf("expected variations applied via fallback, got applied=%v count=%d err=%q", res.VariationsApplied, res.VariationsCount, res.VariationsError)
+	}
+	if len(initBodies) != 2 {
+		t.Fatalf("expected 2 init_tier_variation attempts (classic + standardise), got %d", len(initBodies))
+	}
+	if _, hasStd := initBodies[1]["standardise_tier_variation"]; !hasStd {
+		t.Fatalf("expected standardise_tier_variation on retry payload: %#v", initBodies[1])
+	}
+	if _, hasModel := initBodies[1]["model"]; !hasModel {
+		t.Fatalf("expected model array on retry payload: %#v", initBodies[1])
+	}
+}

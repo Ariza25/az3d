@@ -46,6 +46,15 @@ export interface HubSaleTermInput {
   value_name?: string;
 }
 
+export interface HubVariationInput {
+  name: string;
+  sku?: string;
+  price?: number;
+  stock?: number;
+  image_id?: string;
+  image_source?: string;
+}
+
 export interface HubImportReferenceRequest {
   marketplace: HubMarketplaceID;
   name?: string;
@@ -75,6 +84,9 @@ export interface HubPublishProductRequest {
   sku?: string;
   gtin?: string;
   description?: string;
+  item_status?: 'NORMAL' | 'UNLIST' | string;
+  variation_tier_name?: string;
+  variations?: HubVariationInput[];
   pictures?: HubPictureInput[];
   attributes?: HubAttributeInput[];
   sale_terms?: HubSaleTermInput[];
@@ -129,6 +141,9 @@ export interface HubPublishResult {
   permalink?: string;
   description_applied: boolean;
   description_error?: string;
+  variations_applied?: boolean;
+  variations_count?: number;
+  variations_error?: string;
   compliance: HubComplianceReport;
   payload_sent: Record<string, any>;
   raw_response?: any;

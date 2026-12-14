@@ -163,13 +163,34 @@ func validateShopee(payload map[string]any, description string, ctx Context) dom
 
 	if !hasNonEmptySlice(payload["logistic_info"]) {
 		addErr("REQUIRED_LOGISTICS", "logistic_info", "logistic_info é obrigatório na Shopee (obtenha os IDs em Logística Shopee e informe no template ou extra_fields.logistic_info).")
+	} else if !hasEnabledShopeeLogistic(payload["logistic_info"]) {
+		addErr("NO_ENABLED_LOGISTICS", "logistic_info", "Ative ao menos 1 canal logístico com enabled=true na Shopee.")
+	}
+
+	if dim, ok := payload["dimension"].(map[string]any); !ok || len(dim) == 0 {
+		addWarn("MISSING_DIMENSIONS", "dimension", "Dimensões da embalagem (package_length, package_width, package_height) não informadas — recomendadas para cálculo de frete na Shopee BR.")
+	}
+	if tax, ok := payload["tax_info"].(map[string]any); !ok || strings.TrimSpace(asString(tax["ncm"])) == "" {
+		addWarn("MISSING_TAX_INFO", "tax_info.ncm", "Dados fiscais (tax_info.ncm) não informados; importe um molde da Shopee ou configure no template para conformidade BR.")
 	}
 
 	picKeys := extractShopeeImageIDs(payload["image"])
 	if len(picKeys) == 0 {
 		addErr("PICTURES_REQUIRED", "image.image_id_list", "Envie ao menos 1 image_id obtido via upload de imagens da Shopee.")
-	} else if !ctx.AllowReuseTemplatePictures && len(ctx.TemplatePictureKeys) > 0 && sameStringSet(picKeys, ctx.TemplatePictureKeys) {
-		addErr("DUPLICATE_TEMPLATE_PICTURES", "image.image_id_list", "As imagens são idênticas às do anúncio molde. Envie novas imagens (ou marque allow_reuse_template_pictures=true) para evitar punição por anúncio duplicado.")
+	} else {
+		if len(picKeys) > 9 {
+			addErr("TOO_MANY_PICTURES", "image.image_id_list", fmt.Sprintf("A Shopee permite no máximo 9 imagens na galeria (foram enviadas %d).", len(picKeys)))
+		}
+		for _, k := range picKeys {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if strings.HasPrefix(lk, "http://") || strings.HasPrefix(lk, "https://") {
+				addWarn("SHOPEE_URL_AUTO_UPLOAD", "image.image_id_list", "URL externa detectada nas fotos: na publicação a imagem será enviada automaticamente ao Media Space da Shopee (ou use 'Subir arquivo' para gerar o image_id agora).")
+				break
+			}
+		}
+		if !ctx.AllowReuseTemplatePictures && len(ctx.TemplatePictureKeys) > 0 && sameStringSet(picKeys, ctx.TemplatePictureKeys) {
+			addErr("DUPLICATE_TEMPLATE_PICTURES", "image.image_id_list", "As imagens são idênticas às do anúncio molde. Envie novas imagens (ou marque allow_reuse_template_pictures=true) para evitar punição por anúncio duplicado.")
+		}
 	}
 
 	gtin := strings.TrimSpace(asString(payload["gtin_code"]))
@@ -540,6 +561,26 @@ func extractAmazonImageURLs(attrs map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func hasEnabledShopeeLogistic(raw any) bool {
+	switch list := raw.(type) {
+	case []map[string]any:
+		for _, m := range list {
+			if en, ok := m["enabled"].(bool); ok && en {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if en, ok := m["enabled"].(bool); ok && en {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func hasNonEmptySlice(raw any) bool {

@@ -232,6 +232,26 @@ export const marketplaceHubApi = {
     return readJsonResponse(res, 'Erro ao carregar logística da Shopee');
   },
 
+  getHubShopeeCategoryAttributes: async (
+    categoryId: string,
+    language = 'pt-BR',
+    tenantId?: number,
+  ): Promise<any> => {
+    const params = new URLSearchParams({ language });
+    const res = await fetch(
+      `${HUB_BASE}/shopee/categories/${encodeURIComponent(categoryId)}/attributes?${params.toString()}`,
+      { headers: getAdminHeaders(tenantId) },
+    );
+    return readJsonResponse(res, 'Erro ao consultar atributos da categoria na Shopee');
+  },
+
+  getHubShopeeItemModels: async (itemId: string, tenantId?: number): Promise<any> => {
+    const res = await fetch(`${HUB_BASE}/shopee/items/${encodeURIComponent(itemId)}/models`, {
+      headers: getAdminHeaders(tenantId),
+    });
+    return readJsonResponse(res, 'Erro ao consultar variações do anúncio na Shopee');
+  },
+
   // --- Store Diagnostics & Executive PDF Reports ---
   getHubStoreMetrics: async (
     marketplace: 'mercadolivre' | 'shopee',

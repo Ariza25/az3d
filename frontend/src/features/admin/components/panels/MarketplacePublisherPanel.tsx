@@ -29,6 +29,7 @@ import {
   HubPublishProductRequest,
   HubPublishResult,
   HubValidationResult,
+  HubVariationInput,
   Product,
 } from '../../../../types';
 import { api } from '../../../../services/api';
@@ -108,6 +109,20 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
   const [allowReusePictures, setAllowReusePictures] = useState(false);
   const [allowReuseGtin, setAllowReuseGtin] = useState(false);
 
+  // Shopee-specific controls
+  const [shopeeItemStatus, setShopeeItemStatus] = useState<'UNLIST' | 'NORMAL'>('UNLIST');
+  const [shopeeWeight, setShopeeWeight] = useState('');
+  const [shopeePkgLength, setShopeePkgLength] = useState('');
+  const [shopeePkgWidth, setShopeePkgWidth] = useState('');
+  const [shopeePkgHeight, setShopeePkgHeight] = useState('');
+  const [shopeeLogistics, setShopeeLogistics] = useState<
+    Array<{ logistic_id: number; logistic_name?: string; enabled: boolean; is_free?: boolean }>
+  >([]);
+  const [variationTierName, setVariationTierName] = useState('Cor');
+  const [variations, setVariations] = useState<
+    Array<{ name: string; sku: string; price: string; stock: string; image_id: string }>
+  >([]);
+
   // Results
   const [previewResult, setPreviewResult] = useState<HubPreparedListing | null>(null);
   const [validationResult, setValidationResult] = useState<HubValidationResult | null>(null);
@@ -167,6 +182,30 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
     setListingTypeId(String(tpl.sanitized_payload?.listing_type_id || ''));
     setDescription(tpl.description || '');
     setPictures([]);
+    if (tpl.marketplace === 'shopee') {
+      const w = tpl.sanitized_payload?.weight;
+      setShopeeWeight(w != null ? String(w) : '');
+      const dim = tpl.sanitized_payload?.dimension;
+      setShopeePkgLength(dim?.package_length != null ? String(dim.package_length) : '');
+      setShopeePkgWidth(dim?.package_width != null ? String(dim.package_width) : '');
+      setShopeePkgHeight(dim?.package_height != null ? String(dim.package_height) : '');
+      const rawLog = Array.isArray(tpl.sanitized_payload?.logistic_info)
+        ? tpl.sanitized_payload.logistic_info
+        : [];
+      setShopeeLogistics(
+        rawLog
+          .filter((l: any) => Number(l?.logistic_id) > 0)
+          .map((l: any) => ({
+            logistic_id: Number(l.logistic_id),
+            logistic_name: l.logistic_name ? String(l.logistic_name) : undefined,
+            enabled: Boolean(l.enabled),
+            is_free: Boolean(l.is_free),
+          })),
+      );
+      setShopeeItemStatus('UNLIST');
+      setVariationTierName('Cor');
+      setVariations([]);
+    }
     setPreviewResult(null);
     setValidationResult(null);
     setPublishResult(null);
@@ -282,15 +321,82 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
     }
   };
 
-  const handleInspectCategoryAttrs = async (catId: string) => {
-    if (!catId || marketplace !== 'mercadolivre') return;
+  const handleInspectCategoryAttrs = async (catId: string, mp: HubMarketplaceID = marketplace) => {
+    if (!catId || (mp !== 'mercadolivre' && mp !== 'shopee')) return;
     setBusyAction('attrs');
     try {
-      const res = await api.getHubMLCategoryAttributes(catId, true, tenantId);
-      setInspectedCategory(catId);
-      setCategoryAttrs(res.attributes || []);
+      if (mp === 'mercadolivre') {
+        const res = await api.getHubMLCategoryAttributes(catId, true, tenantId);
+        setInspectedCategory(catId);
+        setCategoryAttrs(res.attributes || []);
+      } else {
+        const res = await api.getHubShopeeCategoryAttributes(catId, 'pt-BR', tenantId);
+        const list = Array.isArray(res?.response?.attribute_list)
+          ? res.response.attribute_list
+          : Array.isArray(res?.attribute_list)
+            ? res.attribute_list
+            : [];
+        setInspectedCategory(catId);
+        setCategoryAttrs(
+          list.map((a: any) => ({
+            id: a.attribute_id,
+            name: a.display_attribute_name || a.original_attribute_name || '',
+            mandatory: Boolean(a.is_mandatory),
+          })),
+        );
+      }
     } catch (err: any) {
-      onMessage({ type: 'error', text: err.message || 'Erro ao buscar atributos obrigatórios da categoria.' });
+      onMessage({ type: 'error', text: err.message || 'Erro ao buscar atributos da categoria.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleLoadShopeeLogistics = async () => {
+    setBusyAction('logistics');
+    try {
+      const res = await api.getHubShopeeLogistics(tenantId);
+      const list = Array.isArray(res?.response?.logistics_channel_list)
+        ? res.response.logistics_channel_list
+        : [];
+      const mapped = list
+        .filter((c: any) => Number(c?.logistics_channel_id) > 0)
+        .map((c: any) => ({
+          logistic_id: Number(c.logistics_channel_id),
+          logistic_name: String(c.logistics_channel_name || `Canal ${c.logistics_channel_id}`),
+          enabled: Boolean(c.enabled),
+          is_free: false,
+        }));
+      if (mapped.length === 0) {
+        onMessage({ type: 'error', text: 'Nenhum canal logístico retornado pela Shopee.' });
+        return;
+      }
+      setShopeeLogistics(mapped);
+      onMessage({ type: 'success', text: `${mapped.length} canal(is) logístico(s) carregado(s) da Shopee.` });
+    } catch (err: any) {
+      onMessage({ type: 'error', text: err.message || 'Erro ao carregar logística da Shopee.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleUploadVariationPicture = async (idx: number, e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || marketplace !== 'shopee') return;
+    setBusyAction(`upload_var_${idx}`);
+    try {
+      const uploaded = await api.uploadHubPicture('shopee', file, tenantId);
+      const picId = String(
+        uploaded?.id || uploaded?.image_id || uploaded?.response?.image_info?.image_id || '',
+      ).trim();
+      if (!picId) {
+        throw new Error('A Shopee não retornou o image_id da foto da variação.');
+      }
+      setVariations((prev) => prev.map((v, i) => (i === idx ? { ...v, image_id: picId } : v)));
+      onMessage({ type: 'success', text: `Foto da variação enviada (ID: ${picId}).` });
+    } catch (err: any) {
+      onMessage({ type: 'error', text: err.message || 'Falha no upload da foto da variação.' });
     } finally {
       setBusyAction(null);
     }
@@ -356,6 +462,56 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
       .filter((a) => a.id.trim() && a.value_name.trim())
       .map((a) => ({ id: a.id.trim(), value_name: a.value_name.trim() }));
     if (cleanAttrs.length > 0) req.attributes = cleanAttrs;
+
+    if (marketplace === 'shopee') {
+      req.item_status = shopeeItemStatus;
+      const extra: Record<string, any> = {};
+      if (shopeeWeight.trim()) {
+        const w = Number(shopeeWeight.replace(',', '.'));
+        if (!Number.isNaN(w) && w > 0) extra.weight = w;
+      }
+      const pLen = parseInt(shopeePkgLength, 10);
+      const pWid = parseInt(shopeePkgWidth, 10);
+      const pHei = parseInt(shopeePkgHeight, 10);
+      if (pLen > 0 && pWid > 0 && pHei > 0) {
+        extra.dimension = {
+          package_length: pLen,
+          package_width: pWid,
+          package_height: pHei,
+        };
+      }
+      if (shopeeLogistics.length > 0) {
+        extra.logistic_info = shopeeLogistics.map((l) => ({
+          logistic_id: l.logistic_id,
+          enabled: l.enabled,
+          is_free: Boolean(l.is_free),
+        }));
+      }
+      if (Object.keys(extra).length > 0) {
+        req.extra_fields = extra;
+      }
+
+      const cleanVars: HubVariationInput[] = variations
+        .filter((v) => v.name.trim())
+        .map((v) => {
+          const entry: HubVariationInput = { name: v.name.trim() };
+          if (v.sku.trim()) entry.sku = v.sku.trim();
+          if (v.price.trim()) {
+            const pVal = Number(v.price.replace(',', '.'));
+            if (!Number.isNaN(pVal) && pVal > 0) entry.price = pVal;
+          }
+          if (v.stock.trim()) {
+            const sVal = parseInt(v.stock, 10);
+            if (!Number.isNaN(sVal) && sVal >= 0) entry.stock = sVal;
+          }
+          if (v.image_id.trim()) entry.image_id = v.image_id.trim();
+          return entry;
+        });
+      if (cleanVars.length > 0) {
+        req.variation_tier_name = variationTierName.trim() || 'Cor';
+        req.variations = cleanVars;
+      }
+    }
     return req;
   };
 
@@ -410,9 +566,15 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
 
   const handleRunPublish = async (e: React.FormEvent) => {
     e.preventDefault();
+    const shopeeModeLabel =
+      marketplace === 'shopee'
+        ? shopeeItemStatus === 'UNLIST'
+          ? ' em modo Rascunho/Oculto (UNLIST)'
+          : ' ATIVO AO VIVO (NORMAL)'
+        : '';
     if (
       !window.confirm(
-        `Publicar este anúncio ao vivo no ${MARKETPLACE_LABELS[marketplace]}? A pré-validação oficial será executada automaticamente antes de publicar.`,
+        `Publicar este anúncio no ${MARKETPLACE_LABELS[marketplace]}${shopeeModeLabel}? A pré-validação oficial será executada automaticamente antes de publicar.`,
       )
     ) {
       return;
@@ -748,10 +910,10 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        {tpl.marketplace === 'mercadolivre' && tpl.category_id && (
+                        {(tpl.marketplace === 'mercadolivre' || tpl.marketplace === 'shopee') && tpl.category_id && (
                           <button
                             type="button"
-                            onClick={() => void handleInspectCategoryAttrs(tpl.category_id!)}
+                            onClick={() => void handleInspectCategoryAttrs(tpl.category_id!, tpl.marketplace)}
                             className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11px] font-bold text-slate-700 hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-slate-300"
                           >
                             Atributos
@@ -1006,6 +1168,294 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
               )}
             </div>
 
+            {/* Shopee-specific Status, Logistics, Dimensions & Variations */}
+            {marketplace === 'shopee' && (
+              <div className="space-y-4">
+                <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-chumbo-800">
+                  <legend className="px-1 text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Status inicial na Shopee
+                  </legend>
+                  <div className="flex flex-wrap gap-4">
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={`${uid}-sh-unlist`}
+                        type="radio"
+                        name="shopee_item_status"
+                        value="UNLIST"
+                        checked={shopeeItemStatus === 'UNLIST'}
+                        onChange={() => setShopeeItemStatus('UNLIST')}
+                        className="h-4 w-4 accent-cyan-600"
+                      />
+                      <label htmlFor={`${uid}-sh-unlist`} className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Oculto / Rascunho (<code>UNLIST</code>) — recomendado para revisar antes
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id={`${uid}-sh-normal`}
+                        type="radio"
+                        name="shopee_item_status"
+                        value="NORMAL"
+                        checked={shopeeItemStatus === 'NORMAL'}
+                        onChange={() => setShopeeItemStatus('NORMAL')}
+                        className="h-4 w-4 accent-cyan-600"
+                      />
+                      <label htmlFor={`${uid}-sh-normal`} className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Ativo imediatamente (<code>NORMAL</code>)
+                      </label>
+                    </div>
+                  </div>
+                </fieldset>
+
+                <fieldset className="space-y-3 rounded-xl border border-slate-200 p-3 dark:border-chumbo-800">
+                  <legend className="px-1 text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Peso, Embalagem e Logística Shopee
+                  </legend>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-sh-weight`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Peso (kg)
+                      </label>
+                      <input
+                        id={`${uid}-sh-weight`}
+                        name="shopee_weight"
+                        type="text"
+                        inputMode="decimal"
+                        value={shopeeWeight}
+                        onChange={(e) => setShopeeWeight(e.target.value)}
+                        placeholder="0.2"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-sh-len`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Comp. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-sh-len`}
+                        name="shopee_pkg_length"
+                        type="text"
+                        inputMode="numeric"
+                        value={shopeePkgLength}
+                        onChange={(e) => setShopeePkgLength(e.target.value)}
+                        placeholder="20"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-sh-wid`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Larg. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-sh-wid`}
+                        name="shopee_pkg_width"
+                        type="text"
+                        inputMode="numeric"
+                        value={shopeePkgWidth}
+                        onChange={(e) => setShopeePkgWidth(e.target.value)}
+                        placeholder="20"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-sh-hei`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Alt. (cm)
+                      </label>
+                      <input
+                        id={`${uid}-sh-hei`}
+                        name="shopee_pkg_height"
+                        type="text"
+                        inputMode="numeric"
+                        value={shopeePkgHeight}
+                        onChange={(e) => setShopeePkgHeight(e.target.value)}
+                        placeholder="20"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                        Canais logísticos ({shopeeLogistics.filter((l) => l.enabled).length} ativos)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadShopeeLogistics()}
+                        disabled={busyAction === 'logistics'}
+                        className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] font-bold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-chumbo-700 dark:text-slate-200 dark:hover:bg-chumbo-800"
+                      >
+                        {busyAction === 'logistics' ? 'Carregando...' : 'Carregar canais da loja'}
+                      </button>
+                    </div>
+                    {shopeeLogistics.length > 0 && (
+                      <div className="flex flex-wrap gap-3">
+                        {shopeeLogistics.map((ch) => (
+                          <div key={ch.logistic_id} className="flex items-center gap-1.5">
+                            <input
+                              id={`${uid}-log-${ch.logistic_id}`}
+                              type="checkbox"
+                              checked={ch.enabled}
+                              onChange={(e) =>
+                                setShopeeLogistics((prev) =>
+                                  prev.map((item) =>
+                                    item.logistic_id === ch.logistic_id
+                                      ? { ...item, enabled: e.target.checked }
+                                      : item,
+                                  ),
+                                )
+                              }
+                              className="h-3.5 w-3.5 accent-cyan-600"
+                            />
+                            <label
+                              htmlFor={`${uid}-log-${ch.logistic_id}`}
+                              className="text-[11px] text-slate-700 dark:text-slate-300"
+                            >
+                              {ch.logistic_name ? `${ch.logistic_name} (${ch.logistic_id})` : `Canal ${ch.logistic_id}`}
+                            </label>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </fieldset>
+
+                <fieldset className="space-y-2.5 rounded-xl border border-slate-200 p-3 dark:border-chumbo-800">
+                  <legend className="px-1 text-xs font-bold text-slate-700 dark:text-slate-300">
+                    Variações Shopee ({variations.length}) — opcional
+                  </legend>
+                  <div className="flex flex-wrap items-end justify-between gap-2">
+                    <div className="space-y-1">
+                      <label htmlFor={`${uid}-tier-name`} className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                        Nome do grupo (Tier)
+                      </label>
+                      <input
+                        id={`${uid}-tier-name`}
+                        name="variation_tier_name"
+                        type="text"
+                        value={variationTierName}
+                        onChange={(e) => setVariationTierName(e.target.value)}
+                        placeholder="Cor"
+                        className="w-40 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVariations((prev) => [
+                          ...prev,
+                          { name: '', sku: '', price: price || '', stock: quantity || '10', image_id: '' },
+                        ])
+                      }
+                      className="rounded-lg border border-cyan-600 px-3 py-1.5 text-xs font-bold text-cyan-700 hover:bg-cyan-50 dark:border-laser-500/40 dark:text-laser-400 dark:hover:bg-laser-500/10"
+                    >
+                      + Adicionar variação
+                    </button>
+                  </div>
+
+                  {variations.map((v, idx) => (
+                    <div
+                      key={idx}
+                      className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5 sm:grid-cols-12 dark:border-chumbo-800 dark:bg-chumbo-950/60"
+                    >
+                      <input
+                        type="text"
+                        value={v.name}
+                        onChange={(e) =>
+                          setVariations((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="Opção (ex.: Preto)"
+                        aria-label={`Nome da variação ${idx + 1}`}
+                        className="sm:col-span-3 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                      />
+                      <input
+                        type="text"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={v.sku}
+                        onChange={(e) =>
+                          setVariations((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, sku: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="SKU"
+                        aria-label={`SKU da variação ${idx + 1}`}
+                        className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-mono text-xs dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                      />
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={v.price}
+                        onChange={(e) =>
+                          setVariations((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, price: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="Preço"
+                        aria-label={`Preço da variação ${idx + 1}`}
+                        className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                      />
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={v.stock}
+                        onChange={(e) =>
+                          setVariations((prev) =>
+                            prev.map((item, i) => (i === idx ? { ...item, stock: e.target.value } : item)),
+                          )
+                        }
+                        placeholder="Qtd"
+                        aria-label={`Estoque da variação ${idx + 1}`}
+                        className="sm:col-span-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                      />
+                      <div className="flex items-center gap-1.5 sm:col-span-4">
+                        <input
+                          type="text"
+                          autoCorrect="off"
+                          spellCheck={false}
+                          value={v.image_id}
+                          onChange={(e) =>
+                            setVariations((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, image_id: e.target.value } : item)),
+                            )
+                          }
+                          placeholder="image_id Shopee"
+                          aria-label={`ID da imagem da variação ${idx + 1}`}
+                          className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1.5 font-mono text-[11px] dark:border-chumbo-700 dark:bg-chumbo-900 dark:text-white"
+                        />
+                        <label className="inline-flex shrink-0 cursor-pointer items-center rounded-lg bg-slate-900 px-2 py-1.5 text-[11px] font-bold text-white hover:bg-slate-800 dark:bg-chumbo-800">
+                          <span>{busyAction === `upload_var_${idx}` ? '...' : 'Foto'}</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={(e) => void handleUploadVariationPicture(idx, e)}
+                            disabled={busyAction !== null}
+                            className="sr-only"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setVariations((prev) => prev.filter((_, i) => i !== idx))}
+                          aria-label={`Remover variação ${idx + 1}`}
+                          className="rounded-lg border border-rose-300 px-2 py-1 text-xs text-rose-600 dark:border-rose-500/30 dark:text-rose-400"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  {variations.length > 0 && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      Regra da Shopee: informe <code>image_id</code> em <strong>todas</strong> as variações ou deixe em
+                      branco em todas.
+                    </p>
+                  )}
+                </fieldset>
+              </div>
+            )}
+
             {/* Pictures */}
             <fieldset className="space-y-2 rounded-xl border border-slate-200 p-3 dark:border-chumbo-800">
               <legend className="px-1 text-xs font-bold text-slate-700 dark:text-slate-300">
@@ -1224,6 +1674,19 @@ export const MarketplacePublisherPanel: React.FC<MarketplacePublisherPanelProps>
                   {publishResult.description_error && (
                     <div className="text-rose-700 dark:text-rose-300">
                       <strong>Aviso descrição:</strong> {publishResult.description_error}
+                    </div>
+                  )}
+                  {(publishResult.variations_applied || publishResult.variations_error) && (
+                    <div>
+                      <strong>Variações aplicadas:</strong>{' '}
+                      {publishResult.variations_applied
+                        ? `Sim (${publishResult.variations_count || 0} variações)`
+                        : 'Não'}
+                    </div>
+                  )}
+                  {publishResult.variations_error && (
+                    <div className="text-rose-700 dark:text-rose-300">
+                      <strong>Aviso variações:</strong> {publishResult.variations_error}
                     </div>
                   )}
                 </dl>

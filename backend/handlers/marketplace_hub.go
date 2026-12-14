@@ -551,6 +551,54 @@ func (h *MarketplaceHubHandler) ShopeeGetItem(c *gin.Context) {
 	c.JSON(http.StatusOK, item)
 }
 
+// GET /api/admin/marketplace-hub/shopee/items/:id/models
+func (h *MarketplaceHubHandler) ShopeeGetItemModels(c *gin.Context) {
+	ctx, accountKey := h.tenantCtx(c)
+	itemID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemID <= 0 {
+		writeHubError(c, hubdomain.NewBadRequest("INVALID_ITEM_ID", "item_id da Shopee deve ser numérico.", nil))
+		return
+	}
+	_, _, shProv, _ := h.buildProviders()
+	modelsRes, err := shProv.GetModelListRaw(ctx, accountKey, itemID)
+	if err != nil {
+		writeHubError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, modelsRes)
+}
+
+// POST /api/admin/marketplace-hub/shopee/items/:id/variations
+func (h *MarketplaceHubHandler) ShopeeInitVariations(c *gin.Context) {
+	ctx, accountKey := h.tenantCtx(c)
+	itemID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || itemID <= 0 {
+		writeHubError(c, hubdomain.NewBadRequest("INVALID_ITEM_ID", "item_id da Shopee deve ser numérico.", nil))
+		return
+	}
+	var req struct {
+		VariationTierName string                     `json:"variation_tier_name"`
+		FallbackPrice     float64                    `json:"fallback_price"`
+		FallbackStock     int                        `json:"fallback_stock"`
+		Variations        []hubdomain.VariationInput `json:"variations"`
+	}
+	if err := decodeHubJSON(c, &req); err != nil {
+		writeHubError(c, err)
+		return
+	}
+	_, _, shProv, _ := h.buildProviders()
+	res, err := shProv.ApplyItemVariations(ctx, accountKey, itemID, req.VariationTierName, req.FallbackPrice, req.FallbackStock, req.Variations)
+	if err != nil {
+		writeHubError(c, err)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"item_id":    itemID,
+		"variations": len(req.Variations),
+		"response":   res,
+	})
+}
+
 // GET /api/admin/marketplace-hub/shopee/categories/:id/attributes
 func (h *MarketplaceHubHandler) ShopeeCategoryAttributes(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)

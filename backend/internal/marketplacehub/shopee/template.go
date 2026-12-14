@@ -26,8 +26,9 @@ func SanitizeListing(raw map[string]any) (sanitized map[string]any, meta map[str
 	if name := strings.TrimSpace(asString(raw["item_name"])); name != "" {
 		sanitized["item_name"] = name
 	}
-	if desc := strings.TrimSpace(asString(raw["description"])); desc != "" {
+	if desc := extractRawShopeeDescription(raw); desc != "" {
 		sanitized["description"] = desc
+		sanitized["description_type"] = "normal"
 	}
 	if catID, ok := asInt64(raw["category_id"]); ok && catID > 0 {
 		sanitized["category_id"] = catID
@@ -58,6 +59,10 @@ func SanitizeListing(raw map[string]any) (sanitized map[string]any, meta map[str
 				if n, ok := asInt(first["stock"]); ok && n > 0 {
 					stock = n
 				}
+			}
+		} else if sumInfo, ok := siv2["summary_info"].(map[string]any); ok {
+			if n, ok := asInt(sumInfo["total_available_stock"]); ok && n > 0 {
+				stock = n
 			}
 		}
 	} else if n, ok := asInt(raw["normal_stock"]); ok && n > 0 {
@@ -173,13 +178,43 @@ func SanitizeListing(raw map[string]any) (sanitized map[string]any, meta map[str
 	sanitized["condition"] = cond
 	sanitized["item_status"] = "NORMAL"
 
+	// Pre-order settings (preserve days_to_ship and is_pre_order).
+	if po, ok := raw["pre_order"].(map[string]any); ok && len(po) > 0 {
+		cleanPO := map[string]any{
+			"is_pre_order": boolOrDefault(po["is_pre_order"], false),
+		}
+		if dts, ok := asInt(po["days_to_ship"]); ok && dts >= 2 {
+			cleanPO["days_to_ship"] = dts
+		}
+		sanitized["pre_order"] = cleanPO
+	}
+
+	// Brazilian fiscal / tax_info (preserve non-empty fields such as ncm, csosn, cfop, origin, etc.).
+	if taxRaw, ok := raw["tax_info"].(map[string]any); ok && len(taxRaw) > 0 {
+		cleanTax := map[string]any{}
+		for k, v := range taxRaw {
+			switch tv := v.(type) {
+			case string:
+				if trimmed := strings.TrimSpace(tv); trimmed != "" {
+					cleanTax[k] = trimmed
+				}
+			case float64, int, int64, bool:
+				cleanTax[k] = tv
+			}
+		}
+		if len(cleanTax) > 0 {
+			sanitized["tax_info"] = cleanTax
+		}
+	}
+
 	if gtin := strings.TrimSpace(asString(raw["gtin_code"])); gtin != "" {
 		sanitized["gtin_code"] = gtin
 		meta["template_gtin"] = gtin
 	}
 
-	// Images (keep image_id_list only; strip read-only image_url_list).
+	// Images (keep image_id_list and image_ratio only; strip read-only image_url_list).
 	var imageIDs []string
+	var imageRatio string
 	if imgObj, ok := raw["image"].(map[string]any); ok {
 		if ids, ok := imgObj["image_id_list"].([]any); ok {
 			for _, id := range ids {
@@ -188,9 +223,14 @@ func SanitizeListing(raw map[string]any) (sanitized map[string]any, meta map[str
 				}
 			}
 		}
+		imageRatio = strings.TrimSpace(asString(imgObj["image_ratio"]))
 	}
 	if len(imageIDs) > 0 {
-		sanitized["image"] = map[string]any{"image_id_list": imageIDs}
+		imgMap := map[string]any{"image_id_list": imageIDs}
+		if imageRatio != "" {
+			imgMap["image_ratio"] = imageRatio
+		}
+		sanitized["image"] = imgMap
 		meta["template_picture_keys"] = imageIDs
 	}
 
@@ -216,9 +256,32 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 	}
 	if req.Price != nil {
 		payload["original_price"] = *req.Price
+	} else if curPrice, ok := asFloat(payload["original_price"]); !ok || curPrice <= 0 {
+		for _, v := range req.Variations {
+			if v.Price != nil && *v.Price > 0 {
+				payload["original_price"] = *v.Price
+				break
+			}
+		}
 	}
 	if req.AvailableQuantity != nil {
 		payload["seller_stock"] = []map[string]any{{"stock": *req.AvailableQuantity}}
+	} else if len(req.Variations) > 0 {
+		totalVarStock := 0
+		for _, v := range req.Variations {
+			if v.Stock != nil && *v.Stock > 0 {
+				totalVarStock += *v.Stock
+			}
+		}
+		if totalVarStock > 0 {
+			payload["seller_stock"] = []map[string]any{{"stock": totalVarStock}}
+		}
+	}
+	if strings.TrimSpace(req.ItemStatus) != "" {
+		st := strings.ToUpper(strings.TrimSpace(req.ItemStatus))
+		if st == "UNLIST" || st == "NORMAL" {
+			payload["item_status"] = st
+		}
 	}
 	if strings.TrimSpace(req.SKU) != "" {
 		payload["item_sku"] = strings.TrimSpace(req.SKU)
@@ -241,9 +304,12 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 	}
 	if description != "" {
 		payload["description"] = description
+		if _, hasDescType := payload["description_type"]; !hasDescType {
+			payload["description_type"] = "normal"
+		}
 	}
 
-	// Replace image_id_list when new pictures are provided.
+	// Replace image_id_list when new pictures are provided (preserving image_ratio if present).
 	if len(req.Pictures) > 0 {
 		ids := make([]string, 0, len(req.Pictures))
 		for _, pic := range req.Pictures {
@@ -253,7 +319,13 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 				ids = append(ids, src)
 			}
 		}
-		payload["image"] = map[string]any{"image_id_list": ids}
+		imgMap := map[string]any{"image_id_list": ids}
+		if existingImg, ok := payload["image"].(map[string]any); ok {
+			if ratio := strings.TrimSpace(asString(existingImg["image_ratio"])); ratio != "" {
+				imgMap["image_ratio"] = ratio
+			}
+		}
+		payload["image"] = imgMap
 	}
 
 	// Merge numeric Shopee attributes by attribute_id.
@@ -265,40 +337,81 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 				continue
 			}
 			valEntry := map[string]any{}
-			if vid, err := strconv.ParseInt(strings.TrimSpace(a.ValueID), 10, 64); err == nil && vid >= 0 && strings.TrimSpace(a.ValueID) != "" {
-				valEntry["value_id"] = vid
+			trimmedVID := strings.TrimSpace(a.ValueID)
+			vname := strings.TrimSpace(a.ValueName)
+			if trimmedVID != "" {
+				if vid, err := strconv.ParseInt(trimmedVID, 10, 64); err == nil && vid >= 0 {
+					valEntry["value_id"] = vid
+				}
+			} else if vname != "" {
+				valEntry["value_id"] = int64(0)
 			}
-			if vname := strings.TrimSpace(a.ValueName); vname != "" {
+			if vname != "" {
 				valEntry["original_value_name"] = vname
 			}
 			if len(valEntry) == 0 {
 				continue
 			}
-			newAttr := map[string]any{
-				"attribute_id":         attrID,
-				"attribute_value_list": []map[string]any{valEntry},
-			}
 			replaced := false
 			for i, ex := range existing {
 				if exID, ok := asInt64(ex["attribute_id"]); ok && exID == attrID {
-					existing[i] = newAttr
+					// Preserve value_unit from existing attribute value when updating free-text/numeric values.
+					if exVals := toMapSlice(ex["attribute_value_list"]); len(exVals) > 0 {
+						if unit := strings.TrimSpace(asString(exVals[0]["value_unit"])); unit != "" {
+							valEntry["value_unit"] = unit
+						}
+					}
+					existing[i] = map[string]any{
+						"attribute_id":         attrID,
+						"attribute_value_list": []map[string]any{valEntry},
+					}
 					replaced = true
 					break
 				}
 			}
 			if !replaced {
-				existing = append(existing, newAttr)
+				existing = append(existing, map[string]any{
+					"attribute_id":         attrID,
+					"attribute_value_list": []map[string]any{valEntry},
+				})
 			}
 		}
 		payload["attribute_list"] = existing
 	}
 
-	// Merge extra Shopee fields (weight, dimension, logistic_info, brand, item_status, pre_order, etc.).
+	// Merge extra Shopee fields (weight, dimension, logistic_info, brand, item_status, pre_order, tax_info, etc.).
+	// Passing nil for a key explicitly removes it from the payload.
 	for k, v := range req.ExtraFields {
+		if v == nil {
+			delete(payload, k)
+			continue
+		}
 		payload[k] = v
 	}
 
 	return payload, description
+}
+
+func extractRawShopeeDescription(raw map[string]any) string {
+	if desc := strings.TrimSpace(asString(raw["description"])); desc != "" {
+		return desc
+	}
+	if dInfo, ok := raw["description_info"].(map[string]any); ok {
+		if ext, ok := dInfo["extended_description"].(map[string]any); ok {
+			if fields, ok := ext["field_list"].([]any); ok {
+				var parts []string
+				for _, f := range fields {
+					if fm, ok := f.(map[string]any); ok {
+						if txt := strings.TrimSpace(asString(fm["text"])); txt != "" {
+							parts = append(parts, txt)
+						}
+					}
+				}
+				return strings.Join(parts, "\n")
+			}
+		}
+	}
+	return ""
 }
 
 func deepCopyMap(src map[string]any) map[string]any {

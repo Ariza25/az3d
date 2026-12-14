@@ -209,6 +209,8 @@ func registerAdminRoutes(api *gin.RouterGroup, h *Handlers, cfg *config.Config) 
 
 			hub.POST("/shopee/parse-url", h.MarketplaceHub.ShopeeParseURL)
 			hub.GET("/shopee/items/:id", h.MarketplaceHub.ShopeeGetItem)
+			hub.GET("/shopee/items/:id/models", h.MarketplaceHub.ShopeeGetItemModels)
+			hub.POST("/shopee/items/:id/variations", h.MarketplaceHub.ShopeeInitVariations)
 			hub.GET("/shopee/categories/:id/attributes", h.MarketplaceHub.ShopeeCategoryAttributes)
 			hub.GET("/shopee/logistics", h.MarketplaceHub.ShopeeLogistics)
 			hub.POST("/shopee/pictures/upload", h.MarketplaceHub.ShopeeUploadPicture)
