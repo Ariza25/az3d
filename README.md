@@ -15,17 +15,17 @@ O foco atual do projeto e:
 - Painel admin para produtos, estoque, pedidos, precificacao e marketplaces.
 - Conta master para operacao multi-tenant.
 - Transportadoras por tenant com credenciais criptografadas e tracking Correios.
-- Importacao/sincronizacao de marketplaces como base operacional.
+- Importacao, sincronizacao, publicacao e relatorios financeiros para marketplaces (Mercado Livre, Shopee e Amazon).
+- Emissao e cancelamento de NF-e (modelo 55 - MEI Simples Nacional) via bridge PHP `sped-nfe`.
 - Docker Compose e CI para validar backend, frontend e imagens.
 
 Nao faz parte do escopo atual:
 
-- Publicacao real completa para marketplaces.
 - Checkout transparente/cartao dentro da propria UI.
 
 ## Stack
 
-- Backend: Go 1.22, Gin, GORM, PostgreSQL.
+- Backend: Go 1.24, Gin, GORM, PostgreSQL (+ PHP 8.3 CLI para NF-e SEFAZ).
 - Frontend: React 18, Vite, TypeScript, Tailwind CSS.
 - Pagamento: Mercado Pago Checkout Pro via Preferences API.
 - Tracking: Correios API Rastro via credenciais do tenant.

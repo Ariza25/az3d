@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"az3d-backend/config"
 	"az3d-backend/database"
 	"az3d-backend/internal/marketplaces"
 	"az3d-backend/internal/marketplaces/mercadolivre"
@@ -893,38 +892,4 @@ func (h *MarketplaceHandler) GetExternalOrders(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, orders)
-}
-
-func ReconcileTenantMarketplaceData(tenantID uint) error {
-	var accounts []models.MarketplaceAccount
-	if err := database.DB.Where("tenant_id = ? AND is_active = ?", tenantID, true).Find(&accounts).Error; err != nil {
-		return err
-	}
-
-	ctx := context.Background()
-	handler := NewMarketplaceHandler(&config.Config{})
-	registry := marketplaceConnectorRegistry()
-	for i := range accounts {
-		connector, ok := registry.Get(accounts[i].Provider)
-		if !ok {
-			continue
-		}
-		_ = handler.syncMarketplaceCatalogAccount(ctx, tenantID, &accounts[i], connector)
-	}
-
-	settings, _ := getOrCreateTenantMarketplaceSettings(tenantID)
-	for i := range accounts {
-		connector, ok := registry.Get(accounts[i].Provider)
-		if !ok {
-			continue
-		}
-		orderResult, err := connector.FetchOrders(ctx, marketplaceAccountFromModel(accounts[i]), marketplaces.OrderSyncInput{Days: 30})
-		if err != nil {
-			continue
-		}
-		for _, externalOrder := range orderResult.Orders {
-			_, _ = importMarketplaceOrder(tenantID, accounts[i].Provider, externalOrder, settings)
-		}
-	}
-	return nil
 }

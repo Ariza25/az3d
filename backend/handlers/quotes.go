@@ -12,7 +12,6 @@ import (
 	"az3d-backend/config"
 	"az3d-backend/database"
 	"az3d-backend/internal/carriers/superfrete"
-	"az3d-backend/internal/stlparser"
 	"az3d-backend/models"
 	"az3d-backend/utils"
 
@@ -25,52 +24,6 @@ type QuoteHandler struct {
 
 func NewQuoteHandler(cfg *config.Config) *QuoteHandler {
 	return &QuoteHandler{cfg: cfg}
-}
-
-var defaultQuoteHandler = NewQuoteHandler(nil)
-
-// CreateCustom3DQuote persists a 3D STL print quote request in PostgreSQL.
-func (h *QuoteHandler) CreateCustom3DQuote(c *gin.Context) {
-	tenantID := getTenantID(c)
-
-	var input models.Custom3DQuoteInput
-	if err := c.ShouldBindJSON(&input); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Dados invalidos: " + err.Error()})
-		return
-	}
-
-	quote := models.Custom3DQuote{
-		TenantID:         tenantID,
-		FileName:         input.FileName,
-		FileSizeMB:       input.FileSizeMB,
-		MaterialType:     input.MaterialType,
-		InfillPercent:    input.InfillPercent,
-		EstimatedWeightG: input.EstimatedWeightG,
-		EstimatedHours:   input.EstimatedHours,
-		EstimatedPrice:   input.EstimatedPrice,
-		CustomerEmail:    input.CustomerEmail,
-		Status:           "pending",
-	}
-
-	if err := database.DB.Create(&quote).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Erro ao salvar solicitacao de orcamento no banco"})
-		return
-	}
-
-	c.JSON(http.StatusCreated, quote)
-}
-
-// GetCustom3DQuotes lists custom 3D quotes for the tenant admin.
-func (h *QuoteHandler) GetCustom3DQuotes(c *gin.Context) {
-	tenantID := getTenantID(c)
-
-	var quotes []models.Custom3DQuote
-	if err := database.DB.Where("tenant_id = ?", tenantID).Order("id desc").Find(&quotes).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Erro ao buscar orcamentos"})
-		return
-	}
-
-	c.JSON(http.StatusOK, quotes)
 }
 
 // CalculateShippingQuote calculates real SuperFrete freight quotes (PAC, SEDEX, Mini Envios).
@@ -314,35 +267,6 @@ func (h *QuoteHandler) CalculateShippingQuote(c *gin.Context) {
 	})
 }
 
-// ParseSTLFile analyzes uploaded .stl 3D mesh and computes volume, dimensions, weight, and price
-func (h *QuoteHandler) ParseSTLFile(c *gin.Context) {
-	fileHeader, err := c.FormFile("file")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Arquivo .STL obrigatório no campo 'file'"})
-		return
-	}
-
-	file, err := fileHeader.Open()
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Falha ao abrir arquivo enviado: " + err.Error()})
-		return
-	}
-	defer file.Close()
-
-	mesh, err := stlparser.ParseSTL(file)
-	if err != nil {
-		c.JSON(http.StatusUnprocessableEntity, gin.H{"error": "Não foi possível processar a malha 3D: " + err.Error()})
-		return
-	}
-
-	material := c.PostForm("material_type")
-	infillStr := c.PostForm("infill_percent")
-	infill, _ := strconv.Atoi(infillStr)
-
-	sliceResult := stlparser.CalculateWeightAndHours(mesh, material, infill)
-	c.JSON(http.StatusOK, sliceResult)
-}
-
 func parseAnyInt(val any) int {
 	if val == nil {
 		return 0
@@ -385,9 +309,3 @@ func parseAnyFloat(val any) float64 {
 	}
 	return 0
 }
-
-// Package-level functions for backward compatibility.
-func CreateCustom3DQuote(c *gin.Context)    { defaultQuoteHandler.CreateCustom3DQuote(c) }
-func GetCustom3DQuotes(c *gin.Context)      { defaultQuoteHandler.GetCustom3DQuotes(c) }
-func CalculateShippingQuote(c *gin.Context) { defaultQuoteHandler.CalculateShippingQuote(c) }
-func ParseSTLFile(c *gin.Context)           { defaultQuoteHandler.ParseSTLFile(c) }

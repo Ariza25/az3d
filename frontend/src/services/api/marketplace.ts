@@ -6,10 +6,6 @@ import {
   ExternalMarketplaceOrder,
   TenantMarketplaceSettings,
   TenantMarketplaceSettingsInput,
-  MLTrendKeyword,
-  MLSearchInsight,
-  MLListingAudit,
-  MLProductOpportunity,
 } from '../../types';
 import {
   API_BASE_URL,
@@ -152,23 +148,6 @@ export const marketplaceApi = {
     return body;
   },
 
-  refreshMarketplaceTokens: async (
-    provider?: string,
-    tenantId?: number
-  ): Promise<{
-    refreshed: number;
-    results: Array<{ provider: string; status: string; message: string }>;
-  }> => {
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/refresh-tokens`, {
-      method: 'POST',
-      headers: getAdminHeaders(tenantId),
-      body: JSON.stringify({ provider }),
-    });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || 'Erro ao renovar token do marketplace');
-    return body;
-  },
-
   testMarketplaceConnection: async (
     provider: string,
     tenantId?: number
@@ -193,95 +172,6 @@ export const marketplaceApi = {
       headers: getAdminHeaders(tenantId),
     });
     if (!res.ok) throw new Error('Erro ao carregar pedidos externos');
-    return res.json();
-  },
-
-  // Mercado Livre & Shopee Trends & Market Intelligence
-  getMLTrends: async (
-    category?: string,
-    provider = 'mercadolivre',
-    tenantId?: number
-  ): Promise<{ category?: string; provider?: string; trends: MLTrendKeyword[] }> => {
-    const params = new URLSearchParams();
-    if (category) params.append('category', category);
-    if (provider) params.append('provider', provider);
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/trends?${params.toString()}`, {
-      headers: getAdminHeaders(tenantId),
-    });
-    if (!res.ok) throw new Error('Erro ao carregar tendências do marketplace');
-    return res.json();
-  },
-
-  refreshMLTrends: async (
-    category?: string,
-    provider = 'mercadolivre',
-    tenantId?: number
-  ): Promise<{ message: string; category?: string; provider?: string; trends: MLTrendKeyword[] }> => {
-    const params = new URLSearchParams();
-    if (category) params.append('category', category);
-    if (provider) params.append('provider', provider);
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/trends/refresh?${params.toString()}`, {
-      method: 'POST',
-      headers: getAdminHeaders(tenantId),
-    });
-    if (!res.ok) throw new Error('Erro ao atualizar tendências do marketplace');
-    return res.json();
-  },
-
-  getMLSearchInsights: async (
-    query?: string,
-    provider = 'mercadolivre',
-    tenantId?: number
-  ): Promise<MLSearchInsight> => {
-    const params = new URLSearchParams();
-    if (query) params.append('q', query);
-    if (provider) params.append('provider', provider);
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/search-insights?${params.toString()}`, {
-      headers: getAdminHeaders(tenantId),
-    });
-    if (!res.ok) throw new Error('Erro ao analisar concorrência no marketplace');
-    return res.json();
-  },
-
-  auditMLListing: async (
-    params: {
-      title?: string;
-      price?: number;
-      images?: number;
-      free_shipping?: boolean;
-      full_shipping?: boolean;
-      material?: string;
-      provider?: string;
-    },
-    tenantId?: number
-  ): Promise<MLListingAudit> => {
-    const urlParams = new URLSearchParams();
-    if (params.title) urlParams.append('title', params.title);
-    if (params.price) urlParams.append('price', String(params.price));
-    if (params.images) urlParams.append('images', String(params.images));
-    if (params.free_shipping) urlParams.append('free_shipping', 'true');
-    if (params.full_shipping) urlParams.append('full_shipping', 'true');
-    if (params.material) urlParams.append('material', params.material);
-    if (params.provider) urlParams.append('provider', params.provider);
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/listing-audit?${urlParams.toString()}`, {
-      headers: getAdminHeaders(tenantId),
-    });
-    if (!res.ok) throw new Error('Erro ao realizar auditoria do anúncio');
-    return res.json();
-  },
-
-  getMLProductOpportunities: async (
-    category?: string,
-    provider = 'mercadolivre',
-    tenantId?: number
-  ): Promise<{ category?: string; provider?: string; opportunities: MLProductOpportunity[] }> => {
-    const params = new URLSearchParams();
-    if (category) params.append('category', category);
-    if (provider) params.append('provider', provider);
-    const res = await fetch(`${API_BASE_URL}/admin/marketplaces/product-opportunities?${params.toString()}`, {
-      headers: getAdminHeaders(tenantId),
-    });
-    if (!res.ok) throw new Error('Erro ao buscar oportunidades de produtos 3D');
     return res.json();
   },
 };

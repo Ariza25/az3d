@@ -65,7 +65,6 @@ func runAutoMigrate(db *gorm.DB) error {
 		&models.PasswordResetToken{},
 		&models.ChatConversation{},
 		&models.ChatMessage{},
-		&models.MarketplaceTrendingKeyword{},
 		&models.MarketplaceListingTemplate{},
 		&models.MarketplacePublishLog{},
 		&models.ShopeeAutoBoostConfig{},
@@ -103,8 +102,40 @@ func runAutoMigrate(db *gorm.DB) error {
 	return nil
 }
 
+// existingTablesWithColumn returns the set of tables in the current schema that have the given column.
+func existingTablesWithColumn(db *gorm.DB, column string) (map[string]struct{}, error) {
+	var tables []string
+	if err := db.Raw(
+		`SELECT table_name FROM information_schema.columns WHERE table_schema = current_schema() AND column_name = ?`,
+		column,
+	).Scan(&tables).Error; err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(tables))
+	for _, t := range tables {
+		set[t] = struct{}{}
+	}
+	return set, nil
+}
+
+// existingForeignKeyConstraints returns the set of FK constraint names in the current schema.
+func existingForeignKeyConstraints(db *gorm.DB) (map[string]struct{}, error) {
+	var names []string
+	if err := db.Raw(
+		`SELECT c.conname FROM pg_constraint c JOIN pg_namespace n ON n.oid = c.connamespace WHERE c.contype = 'f' AND n.nspname = current_schema()`,
+	).Scan(&names).Error; err != nil {
+		return nil, err
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	return set, nil
+}
+
 // cleanupOrphanedRows removes rows whose tenant no longer exists before the
-// database starts enforcing tenant foreign keys.
+// database starts enforcing tenant foreign keys. Tables that already have the
+// cascade FK enforced are skipped to keep Cloud Run cold starts fast.
 func cleanupOrphanedRows(db *gorm.DB) error {
 	var tenantsTableExists bool
 	if err := db.Raw(
@@ -116,15 +147,20 @@ func cleanupOrphanedRows(db *gorm.DB) error {
 		return nil
 	}
 
+	existingFKs, err := existingForeignKeyConstraints(db)
+	if err != nil {
+		return err
+	}
+	tablesWithTenantID, err := existingTablesWithColumn(db, "tenant_id")
+	if err != nil {
+		return err
+	}
+
 	for _, table := range tenantScopedTables {
-		var colExists int64
-		if err := db.Raw(
-			"SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = ? AND column_name = 'tenant_id'",
-			table,
-		).Scan(&colExists).Error; err != nil {
-			return err
+		if _, hasFK := existingFKs["fk_"+table+"_tenant_cascade"]; hasFK {
+			continue
 		}
-		if colExists == 0 {
+		if _, hasCol := tablesWithTenantID[table]; !hasCol {
 			continue
 		}
 
@@ -144,14 +180,22 @@ func cleanupOrphanedRows(db *gorm.DB) error {
 
 func ensureTenantCascadeConstraints(db *gorm.DB) error {
 	return db.Transaction(func(tx *gorm.DB) error {
+		existingFKs, err := existingForeignKeyConstraints(tx)
+		if err != nil {
+			return err
+		}
+		tablesWithTenantID, err := existingTablesWithColumn(tx, "tenant_id")
+		if err != nil {
+			return err
+		}
+
 		for _, table := range tenantScopedTables {
 			constraint := "fk_" + table + "_tenant_cascade"
-			if err := tx.Exec(fmt.Sprintf(
-				`ALTER TABLE "%s" DROP CONSTRAINT IF EXISTS "%s"`,
-				table,
-				constraint,
-			)).Error; err != nil {
-				return fmt.Errorf("remover constraint %s: %w", constraint, err)
+			if _, ok := existingFKs[constraint]; ok {
+				continue
+			}
+			if _, ok := tablesWithTenantID[table]; !ok {
+				continue
 			}
 			if err := tx.Exec(fmt.Sprintf(
 				`ALTER TABLE "%s" ADD CONSTRAINT "%s" FOREIGN KEY ("tenant_id") REFERENCES "tenants"("id") ON UPDATE CASCADE ON DELETE CASCADE`,
@@ -162,15 +206,14 @@ func ensureTenantCascadeConstraints(db *gorm.DB) error {
 			}
 		}
 
-		if err := tx.Exec(`DELETE FROM "order_items" AS item WHERE NOT EXISTS (SELECT 1 FROM "orders" AS parent_order WHERE parent_order.id = item.order_id)`).Error; err != nil {
-			return fmt.Errorf("limpar itens de pedido orfaos: %w", err)
-		}
 		const orderItemsConstraint = "fk_order_items_order_cascade"
-		if err := tx.Exec(`ALTER TABLE "order_items" DROP CONSTRAINT IF EXISTS "` + orderItemsConstraint + `"`).Error; err != nil {
-			return fmt.Errorf("remover constraint %s: %w", orderItemsConstraint, err)
-		}
-		if err := tx.Exec(`ALTER TABLE "order_items" ADD CONSTRAINT "` + orderItemsConstraint + `" FOREIGN KEY ("order_id") REFERENCES "orders"("id") ON UPDATE CASCADE ON DELETE CASCADE`).Error; err != nil {
-			return fmt.Errorf("criar constraint %s: %w", orderItemsConstraint, err)
+		if _, ok := existingFKs[orderItemsConstraint]; !ok {
+			if err := tx.Exec(`DELETE FROM "order_items" AS item WHERE NOT EXISTS (SELECT 1 FROM "orders" AS parent_order WHERE parent_order.id = item.order_id)`).Error; err != nil {
+				return fmt.Errorf("limpar itens de pedido orfaos: %w", err)
+			}
+			if err := tx.Exec(`ALTER TABLE "order_items" ADD CONSTRAINT "` + orderItemsConstraint + `" FOREIGN KEY ("order_id") REFERENCES "orders"("id") ON UPDATE CASCADE ON DELETE CASCADE`).Error; err != nil {
+				return fmt.Errorf("criar constraint %s: %w", orderItemsConstraint, err)
+			}
 		}
 		return nil
 	})

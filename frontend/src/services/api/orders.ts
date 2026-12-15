@@ -136,30 +136,6 @@ export const ordersApi = {
     return data;
   },
 
-  // Orçamentos 3D Customizados
-  createCustom3DQuote: async (
-    payload: {
-      file_name: string;
-      file_size_mb: number;
-      material_type: string;
-      infill_percent: number;
-      estimated_weight_g: number;
-      estimated_hours: number;
-      estimated_price: number;
-      customer_email?: string;
-    },
-    tenantId?: number
-  ): Promise<any> => {
-    const res = await fetch(`${API_BASE_URL}/quotes/custom-3d`, {
-      method: 'POST',
-      headers: getHeaders(tenantId),
-      body: JSON.stringify(payload),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Erro ao enviar orçamento 3D');
-    return data;
-  },
-
   // Cotação de Frete SuperFrete / Correios em Tempo Real
   calculateFreightQuote: async (
     zipCode: string,

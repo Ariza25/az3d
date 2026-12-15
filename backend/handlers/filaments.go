@@ -20,8 +20,6 @@ func NewFilamentHandler() *FilamentHandler {
 	return &FilamentHandler{}
 }
 
-var defaultFilamentHandler = NewFilamentHandler()
-
 // GetFilamentSpools returns filament spools for the authenticated tenant.
 func (h *FilamentHandler) GetFilamentSpools(c *gin.Context) {
 	tenantID := getTenantID(c)
@@ -33,11 +31,6 @@ func (h *FilamentHandler) GetFilamentSpools(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, spools)
-}
-
-// GetFilamentSpools package wrapper for backward compatibility.
-func GetFilamentSpools(c *gin.Context) {
-	defaultFilamentHandler.GetFilamentSpools(c)
 }
 
 // CreateFilamentSpool creates a new filament spool in PostgreSQL.
@@ -407,10 +400,11 @@ func (h *FilamentHandler) GetFilamentSpoolLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, logs)
 }
 
-// Package-level functions for backward compatibility.
-func CreateFilamentSpool(c *gin.Context)  { defaultFilamentHandler.CreateFilamentSpool(c) }
-func UpdateFilamentSpool(c *gin.Context)  { defaultFilamentHandler.UpdateFilamentSpool(c) }
-func DeleteFilamentSpool(c *gin.Context)  { defaultFilamentHandler.DeleteFilamentSpool(c) }
-func CheckOrderFilament(c *gin.Context)   { defaultFilamentHandler.CheckOrderFilament(c) }
-func DeductFilament(c *gin.Context)       { defaultFilamentHandler.DeductFilament(c) }
-func GetFilamentSpoolLogs(c *gin.Context) { defaultFilamentHandler.GetFilamentSpoolLogs(c) }
+func parseWeightString(value string) float64 {
+	value = strings.ReplaceAll(value, ",", ".")
+	for _, suffix := range []string{"gramas", "grams", "g"} {
+		value = strings.ReplaceAll(strings.ToLower(value), suffix, "")
+	}
+	result, _ := strconv.ParseFloat(strings.TrimSpace(value), 64)
+	return result
+}

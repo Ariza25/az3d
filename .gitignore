@@ -16,8 +16,9 @@ gha-creds-*.json
 uploads/
 *.log
 
-# Local tooling output
+# Local tooling output & operational drafts
 graphify-out/
+drafts/
 frontend/test-results/
 frontend/playwright-report/
 
@@ -27,9 +28,7 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local AI worker & Maker Engine
-backend/workers/TripoSR/
-backend/workers/**/__pycache__/
+# Maker Engine & Python cache
 __pycache__/
 *.py[cod]
 maker-engine/.venv/

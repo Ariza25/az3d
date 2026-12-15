@@ -64,14 +64,19 @@ docker compose config
 
 Backend:
 
-- `backend/main.go`: router, CORS, middlewares e rotas.
+- `backend/main.go`: entrypoint da aplicacao (inicializa config, banco e `internal/app`).
+- `backend/internal/app`: bootstrap, handlers wiring, background jobs e router (`router.go`).
 - `backend/config`: carregamento de envs.
 - `backend/database`: conexao, migration e bootstrap inicial.
 - `backend/models`: entidades e inputs.
 - `backend/handlers`: HTTP handlers.
 - `backend/middleware`: auth/admin middleware.
-- `backend/internal/marketplaces`: conectores de marketplace.
-- `backend/internal/carriers`: contratos e conectores de transportadora.
+- `backend/internal/services`: servicos de dominio (precificacao, cupons).
+- `backend/internal/marketplaces`: conectores de sincronizacao de marketplace (Mercado Livre, Shopee, Amazon).
+- `backend/internal/marketplacehub`: hub de templates, compliance, publicacao, metricas, boost Shopee e relatorios PDF.
+- `backend/internal/fiscal` e `backend/fiscal`: cliente Go + bridge PHP (`sped-nfe`) para emissao e cancelamento de NF-e (modelo 55).
+- `backend/internal/carriers`: contratos e conectores de transportadora (Correios/SuperFrete).
+- `backend/cmd/az3d-*-mcp` e `backend/internal/mcpserver`: servidores MCP read-only por marketplace.
 - contas de transportadora ficam em `tenant_carrier_accounts`, com credenciais criptografadas.
 
 Maker Engine (ProjetoMaker 3D integrado):
@@ -83,11 +88,15 @@ Maker Engine (ProjetoMaker 3D integrado):
 
 Frontend:
 
-- `frontend/src/apps/store`: app da store.
-- `frontend/src/apps/admin`: app admin.
-- `frontend/src/components`: UI compartilhada.
-- `frontend/src/context`: auth/cart.
-- `frontend/src/services/api.ts`: cliente HTTP.
+- `frontend/src/features/store`: catalogo e vitrine publica.
+- `frontend/src/features/admin`: painel administrativo (produtos, pedidos, marketplaces, relatorios, NF-e, Estudio 3D e Split 3MF).
+- `frontend/src/features/cart`: carrinho e checkout.
+- `frontend/src/features/user-settings`: perfil e configuracoes do comprador.
+- `frontend/src/apps`: wrappers de rota/autenticacao (`AdminApp`, `StoreApp`, `CatalogApp`, `LoginPage`).
+- `frontend/src/components`: UI kit compartilhado.
+- `frontend/src/shared`: hooks, utilitarios e motores 3MF/malha compartilhados.
+- `frontend/src/context`: auth/cart/loading/theme.
+- `frontend/src/services/api/`: clientes HTTP modularizados por dominio.
 - `frontend/src/types`: contratos TypeScript.
 
 ## Pagamento

@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,7 +101,7 @@ func (m *Mailer) sendMail(toEmail string, subject string, htmlBody string) error
 	if port <= 0 {
 		port = 587
 	}
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 
 	from := strings.TrimSpace(m.cfg.SMTPFrom)
 	if from == "" {
