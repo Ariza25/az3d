@@ -94,7 +94,7 @@ func GenerateStoreMetricsPDF(r domain.StoreMetricsReport) ([]byte, error) {
 
 	pdf.Ln(6)
 	seriesTitle := fallbackStr(r.Traffic.SeriesLabel, "Visitas Diárias")
-	drawSectionTitle(pdf, tr, fmt.Sprintf("3. Evolução de %s (Últimos %d dias)", seriesTitle, maxInt(r.PeriodDays, 1)))
+	drawSectionTitle(pdf, tr, fmt.Sprintf("3. Evolução de %s (%s)", seriesTitle, formatReportPeriodHeading(r)))
 	drawVisitsChart(pdf, tr, r)
 
 	// =========================================================================
@@ -198,7 +198,7 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	pdf.SetXY(x+6, y+18.5)
 	pdf.SetFont("Helvetica", "", 8.5)
 	setText(pdf, rgb{185, 198, 220})
-	periodLine := fmt.Sprintf("Janela analisada: últimos %d dias  |  Gerado em: %s", maxInt(r.PeriodDays, 30), genDateStr)
+	periodLine := fmt.Sprintf("Janela analisada: %s  |  Gerado em: %s", formatReportPeriodBanner(r), genDateStr)
 	pdf.CellFormat(122, 5, tr(periodLine), "", 1, "L", false, 0, "")
 
 	// Right-side Reputation / Account Health Pill
@@ -241,6 +241,30 @@ func drawHeaderBanner(pdf *fpdf.Fpdf, tr func(string) string, r domain.StoreMetr
 	}
 
 	pdf.SetY(y + h)
+}
+
+func formatISODateBR(iso string) string {
+	s := strings.TrimSpace(iso)
+	if len(s) >= 10 && s[4] == '-' && s[7] == '-' {
+		return s[8:10] + "/" + s[5:7] + "/" + s[0:4]
+	}
+	return s
+}
+
+func formatReportPeriodBanner(r domain.StoreMetricsReport) string {
+	days := maxInt(r.PeriodDays, 1)
+	if strings.TrimSpace(r.DateFrom) != "" && strings.TrimSpace(r.DateTo) != "" {
+		return fmt.Sprintf("%s a %s (%dd)", formatISODateBR(r.DateFrom), formatISODateBR(r.DateTo), days)
+	}
+	return fmt.Sprintf("últimos %d dias", maxInt(r.PeriodDays, 30))
+}
+
+func formatReportPeriodHeading(r domain.StoreMetricsReport) string {
+	days := maxInt(r.PeriodDays, 1)
+	if strings.TrimSpace(r.DateFrom) != "" && strings.TrimSpace(r.DateTo) != "" {
+		return fmt.Sprintf("%s a %s · %d dias", formatISODateBR(r.DateFrom), formatISODateBR(r.DateTo), days)
+	}
+	return fmt.Sprintf("Últimos %d dias", days)
 }
 
 func drawSectionTitle(pdf *fpdf.Fpdf, tr func(string) string, title string) {

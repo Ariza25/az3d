@@ -514,11 +514,18 @@ export interface HubMarketIntelligenceMetrics {
   best_sellers?: HubCategoryHighlightMetric[];
 }
 
+export interface HubStoreMetricsDateRange {
+  dateFrom?: string;
+  dateTo?: string;
+}
+
 export interface HubStoreMetricsReport {
   marketplace: HubMarketplaceID | 'all';
   account_key: string;
   generated_at: string;
   period_days: number;
+  date_from?: string;
+  date_to?: string;
   seller: HubSellerProfileMetrics;
   traffic: HubTrafficMetrics;
   sales: HubSalesMetrics;

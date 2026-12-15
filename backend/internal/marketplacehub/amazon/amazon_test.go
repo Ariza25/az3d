@@ -436,3 +436,50 @@ func TestCollectStoreMetrics_AmazonLiveWithFinancesAndListings(t *testing.T) {
 		t.Errorf("expected recommendations to be populated")
 	}
 }
+
+func TestBuildAmazonSales_DoesNotDoubleDeductPromotionAndReconcilesNetProceeds(t *testing.T) {
+	now := time.Now().UTC()
+	from := now.AddDate(0, 0, -30)
+
+	// ItemPrice = 100.00 (gross pre-promo), PromotionDiscount = 10.00, buyer ShippingPrice = 12.00
+	// -> OrderTotalAmount = 102.00. Finances: Commission = 15.00, ShippingHB = 12.00 (offset by buyer shipping),
+	// Promo = 10.00 -> SellerNetProceeds = 100 + 12 - 15 - 12 - 10 = 75.00.
+	order := AmazonOrder{
+		AmazonOrderID:       "701-9999999-0000001",
+		OrderStatus:         "Shipped",
+		PurchaseDate:        now,
+		FulfillmentChannel:  "MFN",
+		OrderTotalAmount:    102.00,
+		OrderTotalCurrency:  "BRL",
+		FinancialsLoaded:    true,
+		SellerSaleFees:      15.00,
+		SellerShippingCost:  12.00,
+		SellerDiscountTotal: 10.00,
+		SellerNetProceeds:   75.00,
+		Items: []AmazonOrderItem{
+			{
+				ASIN:              "B0TEST01",
+				SellerSKU:         "SKU-01",
+				Title:             "Vaso 3D",
+				QuantityOrdered:   1,
+				ItemPrice:         100.00,
+				ShippingPrice:     12.00,
+				PromotionDiscount: 10.00,
+			},
+		},
+	}
+
+	sales, _, _, _ := buildAmazonSales([]AmazonOrder{order}, from, now)
+	if sales.GrossRevenue != 100.00 {
+		t.Errorf("GrossRevenue = %.2f, want 100.00 (ItemPrice pre-promo, excluding buyer shipping)", sales.GrossRevenue)
+	}
+	if sales.TotalShippingCost != 0.00 {
+		t.Errorf("TotalShippingCost = %.2f, want 0.00 (buyer paid 12.00 shipping offsetting 12.00 postage)", sales.TotalShippingCost)
+	}
+	if sales.TotalDiscounts != 10.00 || sales.TotalSaleFees != 15.00 {
+		t.Errorf("unexpected fees/disc: fees=%.2f disc=%.2f", sales.TotalSaleFees, sales.TotalDiscounts)
+	}
+	if sales.NetRevenue != 75.00 {
+		t.Errorf("NetRevenue = %.2f, want 75.00 (exact SellerNetProceeds)", sales.NetRevenue)
+	}
+}

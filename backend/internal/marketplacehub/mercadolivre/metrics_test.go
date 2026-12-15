@@ -1034,3 +1034,78 @@ func TestGetItemPerformanceWithUserProductFallback(t *testing.T) {
 		t.Fatalf("unexpected performance payload: %+v", perf)
 	}
 }
+
+func TestEnrichOrdersFinancials_DoesNotDoubleDeductPricePromotions(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/orders/2001/discounts":
+			// Price promotion (type="discount", already subtracted from unit_price) + seller coupon (type="coupon", post-unit_price)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"details": []map[string]any{
+					{
+						"type":  "discount",
+						"items": []map[string]any{{"id": "MLB1", "amounts": map[string]any{"seller": 10.0}}},
+					},
+					{
+						"type":  "coupon",
+						"items": []map[string]any{{"id": "MLB1", "amounts": map[string]any{"seller": 4.0}}},
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	p := newTestProvider(srv.URL)
+	orders := []OrderRecord{
+		{
+			ID:          2001,
+			Status:      "paid",
+			TotalAmount: 90,
+			PaidAmount:  86,
+			CurrencyID:  "BRL",
+		},
+	}
+	// Embedded discounts reflect the R$ 10 price promo already baked into unit_price=90 (full_unit_price=100).
+	if err := json.Unmarshal([]byte(`[{"item":{"id":"MLB1","title":"Vaso"},"quantity":1,"unit_price":90,"full_unit_price":100,"sale_fee":15,"discounts":[{"amounts":{"full":10,"seller":10}}]}]`), &orders[0].OrderItems); err != nil {
+		t.Fatal(err)
+	}
+
+	p.EnrichOrdersFinancials(context.Background(), "default", "3624201494", orders)
+	sales, _ := buildSalesMetrics(orders, 1, 50, true)
+
+	if sales.GrossRevenue != 90 {
+		t.Errorf("GrossRevenue = %.2f, want 90.00", sales.GrossRevenue)
+	}
+	if sales.TotalDiscounts != 4 {
+		t.Errorf("TotalDiscounts = %.2f, want 4.00 (price discount must NOT be double-deducted)", sales.TotalDiscounts)
+	}
+	if sales.NetRevenue != 71 {
+		t.Errorf("NetRevenue = %.2f, want 71.00 (90 - 15 fee - 4 coupon)", sales.NetRevenue)
+	}
+}
+
+func TestResolveBillingPeriodKeysFromMeta_ProbesOpenCycleEvenOn90dFourPeriods(t *testing.T) {
+	fromUTC := time.Date(2026, 9, 15, 0, 0, 0, 0, time.UTC)
+	toUTC := time.Date(2026, 12, 15, 23, 59, 59, 0, time.UTC)
+
+	periods := []billingPeriodMeta{
+		{Key: "2026-12-01", DateFrom: "2026-11-07", DateTo: "2026-12-06", Status: "CLOSED", Amount: 200},
+		{Key: "2026-11-01", DateFrom: "2026-10-07", DateTo: "2026-11-06", Status: "CLOSED", Amount: 180},
+		{Key: "2026-10-01", DateFrom: "2026-09-07", DateTo: "2026-10-06", Status: "CLOSED", Amount: 150},
+		{Key: "2026-09-01", DateFrom: "2026-08-07", DateTo: "2026-09-06", Status: "CLOSED", Amount: 100},
+	}
+	keys, opt := resolveBillingPeriodKeysFromMeta(periods, fromUTC, toUTC)
+	foundOpen := false
+	for _, k := range keys {
+		if k == "2027-01-01" && opt[k] {
+			foundOpen = true
+		}
+	}
+	if !foundOpen {
+		t.Fatalf("expected next open cycle 2027-01-01 to be probed as optional when 90d crosses 4 cycles, got keys=%v opt=%v", keys, opt)
+	}
+}

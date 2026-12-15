@@ -443,10 +443,18 @@ func (p *Provider) GetProductAdsMetrics(ctx context.Context, accountKey, siteID 
 	out.AdvertiserID = chosen.AdvertiserID
 	out.AdvertiserName = firstNonEmpty(chosen.AdvertiserName, chosen.AccountName)
 
-	// Product Ads metrics API supports up to 90 days backward.
+	// Product Ads metrics API supports up to 90 days backward from today.
+	nowUTC := time.Now().UTC()
 	toUTC := to.UTC()
 	fromUTC := from.UTC()
-	minFrom := toUTC.AddDate(0, 0, -89)
+	minFrom := nowUTC.AddDate(0, 0, -89)
+	if toMin := toUTC.AddDate(0, 0, -89); toMin.After(minFrom) {
+		minFrom = toMin
+	}
+	if toUTC.Before(minFrom) {
+		out.Note = "Métricas de Product Ads ficam disponíveis na API do ML apenas nos últimos 90 dias."
+		return out, itemMap, nil
+	}
 	if fromUTC.Before(minFrom) {
 		fromUTC = minFrom
 		out.Note = "Métricas de Product Ads limitadas pela API do ML aos últimos 90 dias."

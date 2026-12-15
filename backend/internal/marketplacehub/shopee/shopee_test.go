@@ -1075,3 +1075,74 @@ func TestShopeePublishListing_AutoUploadAndVariationsWithFallback(t *testing.T) 
 		t.Fatalf("expected model array on retry payload: %#v", initBodies[1])
 	}
 }
+
+func TestBuildShopeeSales_ReconcilesExactEscrowWithoutDoubleDiscount(t *testing.T) {
+	now := time.Now().UTC()
+	from := now.AddDate(0, 0, -30)
+
+	// Product price R$ 50.00, seller voucher R$ 5.00, buyer paid R$ 10.00 shipping -> TotalAmount = R$ 55.00.
+	// Commission+Service = R$ 12.00, actual shipping = R$ 10.00 (seller ship = 0), official EscrowAmount = 50 - 5 - 12 = R$ 33.00.
+	order := OrderDetail{
+		OrderSN:             "261015ABC123",
+		OrderStatus:         "COMPLETED",
+		Currency:            "BRL",
+		CreateTime:          now.Unix(),
+		TotalAmount:         55.00,
+		EscrowLoaded:        true,
+		EscrowAmount:        33.00,
+		EscrowProductGross:  50.00,
+		SellerSaleFees:      12.00,
+		SellerShippingCost:  0.00,
+		SellerDiscountTotal: 5.00,
+	}
+	order.ItemList = append(order.ItemList, struct {
+		ItemID                 int64   `json:"item_id"`
+		ItemName               string  `json:"item_name"`
+		ItemSKU                string  `json:"item_sku"`
+		ModelQuantityPurchased int     `json:"model_quantity_purchased"`
+		ModelDiscountedPrice   float64 `json:"model_discounted_price"`
+		ModelOriginalPrice     float64 `json:"model_original_price"`
+	}{
+		ItemID:                 777,
+		ItemName:               "Vaso 3D",
+		ModelQuantityPurchased: 2,
+		ModelDiscountedPrice:   25.00,
+		ModelOriginalPrice:     30.00,
+	})
+
+	sales, perItem, _, _ := buildShopeeSales([]OrderDetail{order}, nil, from, now)
+	if sales.GrossRevenue != 50.00 {
+		t.Errorf("GrossRevenue = %.2f, want 50.00 (product subtotal without buyer shipping)", sales.GrossRevenue)
+	}
+	if sales.TotalSaleFees != 12.00 || sales.TotalDiscounts != 5.00 || sales.TotalShippingCost != 0 {
+		t.Errorf("unexpected costs: fees=%.2f ship=%.2f disc=%.2f", sales.TotalSaleFees, sales.TotalShippingCost, sales.TotalDiscounts)
+	}
+	if sales.NetRevenue != 33.00 {
+		t.Errorf("NetRevenue = %.2f, want 33.00 (exact official EscrowAmount)", sales.NetRevenue)
+	}
+	if agg := perItem[777]; agg == nil || agg.Revenue != 50.00 || agg.SaleFees != 12.00 || agg.Discounts != 5.00 {
+		t.Errorf("unexpected item agg: %+v", agg)
+	}
+
+	// Fallback case: empty ItemList so GrossRevenue uses TotalAmount (45.00, ALREADY post-voucher),
+	// EscrowAmount = 33.00 -> voucher must NOT be deducted a second time!
+	orderNoItems := OrderDetail{
+		OrderSN:             "261015NOITEM",
+		OrderStatus:         "COMPLETED",
+		Currency:            "BRL",
+		CreateTime:          now.Unix(),
+		TotalAmount:         45.00,
+		EscrowLoaded:        true,
+		EscrowAmount:        33.00,
+		SellerSaleFees:      12.00,
+		SellerShippingCost:  0.00,
+		SellerDiscountTotal: 5.00,
+	}
+	sales2, _, _, _ := buildShopeeSales([]OrderDetail{orderNoItems}, nil, from, now)
+	if sales2.NetRevenue != 33.00 {
+		t.Errorf("fallback NetRevenue = %.2f, want 33.00 (must not double-deduct voucher)", sales2.NetRevenue)
+	}
+	if sales2.TotalDiscounts != 0 {
+		t.Errorf("fallback TotalDiscounts = %.2f, want 0.00 (already reflected in TotalAmount)", sales2.TotalDiscounts)
+	}
+}

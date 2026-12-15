@@ -22,13 +22,18 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	if accountKey == "" {
 		accountKey = "default"
 	}
-	days := opts.Days
-	if days <= 0 {
-		days = 30
+	now := time.Now().UTC()
+	rng, rngErr := domain.ResolveMetricsDateRange(now, opts.Days, opts.DateFrom, opts.DateTo, 150)
+	if rngErr != nil {
+		return domain.StoreMetricsReport{
+			Marketplace: domain.MarketplaceMercadoLivre,
+			AccountKey:  accountKey,
+			GeneratedAt: now,
+		}, rngErr
 	}
-	if days > 150 {
-		days = 150
-	}
+	days := rng.Days
+	from := rng.From
+	to := rng.To
 	maxItems := opts.MaxItems
 	if maxItems <= 0 {
 		maxItems = 50
@@ -37,14 +42,13 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		maxItems = 200
 	}
 
-	now := time.Now().UTC()
-	from := now.AddDate(0, 0, -days)
-
 	report := domain.StoreMetricsReport{
 		Marketplace: domain.MarketplaceMercadoLivre,
 		AccountKey:  accountKey,
 		GeneratedAt: now,
 		PeriodDays:  days,
+		DateFrom:    rng.DateFrom,
+		DateTo:      rng.DateTo,
 	}
 
 	// 1. Resolve seller profile + full seller_reputation via /users/{id} or /users/me.
@@ -173,7 +177,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		warningRes = res
 	})
 	runAsync(func() {
-		res, e := p.GetUserVisitsTimeWindow(ctx, accountKey, userID, days)
+		res, e := p.GetUserVisitsRange(ctx, accountKey, userID, rng)
 		if e != nil {
 			addWarn("Falha ao consultar visitas da loja: " + e.Error())
 			return
@@ -185,7 +189,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	// and lets DRE reuse both /monthly/periods and /group/ML/details rows).
 	runAsync(func() {
 		const liveOrdersCap = 1000
-		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, now, liveOrdersCap)
+		list, total, e := p.SearchSellerOrders(ctx, accountKey, userID, from, to, liveOrdersCap)
 		needBillingOrders := false
 		if e != nil {
 			isForbidden := strings.Contains(e.Error(), "403") || strings.Contains(e.Error(), "PolicyAgent")
@@ -209,7 +213,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		var rowsByPeriod map[string][]billingDetailRow
 
 		if needBillingOrders {
-			bRes, bErr := p.searchOrdersFromBillingPeriodsWithMeta(ctx, accountKey, report.Seller.SiteID, from, now, periods)
+			bRes, bErr := p.searchOrdersFromBillingPeriodsWithMeta(ctx, accountKey, report.Seller.SiteID, from, to, periods)
 			if bErr == nil {
 				orders = bRes.Orders
 				ordersTotal = len(bRes.Orders)
@@ -240,7 +244,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + periodsErr.Error())
 			return
 		}
-		bs, partialDRE, bsErr := p.buildBillingSummaryFromPeriods(ctx, accountKey, report.Seller.SiteID, from, now, periods, rowsByPeriod)
+		bs, partialDRE, bsErr := p.buildBillingSummaryFromPeriods(ctx, accountKey, report.Seller.SiteID, from, to, periods, rowsByPeriod)
 		if bsErr != nil {
 			addWarn("Falha ao consultar resumo oficial de faturamento (DRE /billing): " + bsErr.Error())
 			return
@@ -268,7 +272,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		answeredQs = list
 	})
 	runAsync(func() {
-		am, im, e := p.GetProductAdsMetrics(ctx, accountKey, report.Seller.SiteID, from, now)
+		am, im, e := p.GetProductAdsMetrics(ctx, accountKey, report.Seller.SiteID, from, to)
 		if e != nil {
 			addWarn("Falha ao consultar Product Ads (/advertising): " + e.Error())
 			return
@@ -285,7 +289,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		promotions = pr
 	})
 	runAsync(func() {
-		ps, warns := p.getPostSaleSummaryInWindow(ctx, accountKey, userID, from, now)
+		ps, warns := p.getPostSaleSummaryInWindow(ctx, accountKey, userID, from, to)
 		for _, w := range warns {
 			addWarn(w)
 		}
@@ -351,7 +355,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 
 	// 5. Enrich analyzed items concurrently (bounded to 8 workers) with visits, /performance,
 	// /purchase_experience, /sale_price, /listing_prices (cached), and /reviews/item.
-	recentReviews := enrichListings(ctx, p, accountKey, report.Seller.SiteID, itemMetrics, from, now, addWarn)
+	recentReviews := enrichListings(ctx, p, accountKey, report.Seller.SiteID, itemMetrics, from, to, addWarn)
 
 	// Recompute per-item conversion rate, estimated net, promo counters, review aggregates, and attention flags.
 	discountedItemsCount := 0

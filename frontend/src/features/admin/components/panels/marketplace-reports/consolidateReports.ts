@@ -69,6 +69,14 @@ const PRIORITY_RANK: Record<string, number> = {
 export const channelLabel = (mp?: string): string => CHANNEL_LABELS[mp || ''] || mp || 'Canal';
 export const channelShortLabel = (mp?: string): string => CHANNEL_SHORT[mp || ''] || mp || 'Canal';
 
+export function formatReputationSalesPeriod(raw?: string): string {
+  const s = (raw || '').trim();
+  if (!s) return '';
+  const match = s.match(/^(\d+)\s*(days?|dias?|d)$/i);
+  if (match) return `${match[1]}d`;
+  return s;
+}
+
 function mergeBillingSummaries(reports: HubStoreMetricsReport[]): HubBillingSummaryMetrics | undefined {
   const summaries = reports
     .map((r) => r.billing_summary)
@@ -305,9 +313,12 @@ export function consolidateStoreReports(
   reports: HubStoreMetricsReport[],
   periodDays: number,
   extraWarnings: string[] = [],
+  dateRange?: { dateFrom?: string; dateTo?: string },
 ): ConsolidatedReportResult {
   const validReports = reports.filter(Boolean);
   const effectiveDays = Math.max(periodDays || validReports[0]?.period_days || 30, 1);
+  const resolvedDateFrom = dateRange?.dateFrom || validReports.find((r) => r.date_from)?.date_from;
+  const resolvedDateTo = dateRange?.dateTo || validReports.find((r) => r.date_to)?.date_to;
 
   // 1. Sales & Financials (sum revenue/fees/costs; take max for tenant-level fixed costs).
   let periodOrders = 0;
@@ -571,11 +582,22 @@ export function consolidateStoreReports(
 
   const currencyId = validReports[0]?.sales.currency_id || 'BRL';
 
+  // Preserve Mercado Livre's real reputation window (e.g. 60d or 365d) instead of falsely
+  // overwriting it with the user's selected financial period (e.g. 90d).
+  const mlSource = validReports.find((r) => r.marketplace === 'mercadolivre');
+  const mlRepPeriod = formatReputationSalesPeriod(mlSource?.seller.sales_period);
+  const consolidatedSalesPeriod =
+    mlRepPeriod && validReports.length > 1
+      ? `ML ${mlRepPeriod} + canais ${effectiveDays}d`
+      : mlRepPeriod || `${effectiveDays}d`;
+
   const report: HubStoreMetricsReport = {
     marketplace: 'all',
     account_key: validReports[0]?.account_key || 'consolidated',
     generated_at: new Date().toISOString(),
     period_days: effectiveDays,
+    date_from: resolvedDateFrom,
+    date_to: resolvedDateTo,
     seller: {
       user_id: channelNames.join(' + '),
       nickname: sellerNames.join(' + ') || 'Todos os Marketplaces',
@@ -589,7 +611,7 @@ export function consolidateStoreReports(
       rating_positive: rateWeightTotal > 0 ? ratingPosWeightSum / rateWeightTotal : 0,
       rating_neutral: 0,
       rating_negative: 0,
-      sales_period: `${effectiveDays}d`,
+      sales_period: consolidatedSalesPeriod,
       sales_completed: salesCompleted,
       claims_rate: rateWeightTotal > 0 ? claimsWeightSum / rateWeightTotal : 0,
       claims_count: claimsCount,

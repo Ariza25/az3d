@@ -459,15 +459,35 @@ func (h *MarketplaceHubHandler) MLUploadPicture(c *gin.Context) {
 	c.JSON(http.StatusCreated, pic)
 }
 
+func parseStoreMetricsOptions(c *gin.Context, accountKey string, defaultDays, defaultMaxItems, maxDays int) (hubdomain.StoreMetricsOptions, error) {
+	opts := hubdomain.StoreMetricsOptions{
+		AccountKey: accountKey,
+		Days:       hubml.ParseIntQuery(c.Query("days"), defaultDays, 1, maxDays),
+		DateFrom:   strings.TrimSpace(c.Query("date_from")),
+		DateTo:     strings.TrimSpace(c.Query("date_to")),
+		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), defaultMaxItems, 1, 200),
+	}
+	if opts.DateFrom != "" || opts.DateTo != "" {
+		resolved, err := hubdomain.ResolveMetricsDateRange(time.Now().UTC(), opts.Days, opts.DateFrom, opts.DateTo, maxDays)
+		if err != nil {
+			return opts, err
+		}
+		opts.Days = resolved.Days
+		opts.DateFrom = resolved.DateFrom
+		opts.DateTo = resolved.DateTo
+	}
+	return opts, nil
+}
+
 // GET /api/admin/marketplace-hub/mercadolivre/metrics/overview
 func (h *MarketplaceHubHandler) MLMetricsOverview(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, mlProv, _, _ := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 50, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, mlProv, _, _ := h.buildProviders()
 	metrics, err := mlProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)
@@ -480,12 +500,12 @@ func (h *MarketplaceHubHandler) MLMetricsOverview(c *gin.Context) {
 // GET /api/admin/marketplace-hub/mercadolivre/metrics/report.pdf
 func (h *MarketplaceHubHandler) MLMetricsReportPDF(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, mlProv, _, _ := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 50, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, mlProv, _, _ := h.buildProviders()
 	metrics, err := mlProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)
@@ -657,12 +677,12 @@ func (h *MarketplaceHubHandler) ShopeeUploadPicture(c *gin.Context) {
 // GET /api/admin/marketplace-hub/shopee/metrics/overview
 func (h *MarketplaceHubHandler) ShopeeMetricsOverview(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, _, shProv, _ := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 90),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 100, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 100, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, _, shProv, _ := h.buildProviders()
 	metrics, err := shProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)
@@ -675,12 +695,12 @@ func (h *MarketplaceHubHandler) ShopeeMetricsOverview(c *gin.Context) {
 // GET /api/admin/marketplace-hub/shopee/metrics/report.pdf
 func (h *MarketplaceHubHandler) ShopeeMetricsReportPDF(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, _, shProv, _ := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 90),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 100, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 100, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, _, shProv, _ := h.buildProviders()
 	metrics, err := shProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)
@@ -834,12 +854,12 @@ func (h *MarketplaceHubHandler) AmazonUploadPicture(c *gin.Context) {
 // GET /api/admin/marketplace-hub/amazon/metrics/overview
 func (h *MarketplaceHubHandler) AmazonMetricsOverview(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, _, _, amzProv := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 50, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, _, _, amzProv := h.buildProviders()
 	metrics, err := amzProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)
@@ -852,12 +872,12 @@ func (h *MarketplaceHubHandler) AmazonMetricsOverview(c *gin.Context) {
 // GET /api/admin/marketplace-hub/amazon/metrics/report.pdf
 func (h *MarketplaceHubHandler) AmazonMetricsReportPDF(c *gin.Context) {
 	ctx, accountKey := h.tenantCtx(c)
-	_, _, _, amzProv := h.buildProviders()
-	opts := hubdomain.StoreMetricsOptions{
-		AccountKey: accountKey,
-		Days:       hubml.ParseIntQuery(c.Query("days"), 30, 1, 150),
-		MaxItems:   hubml.ParseIntQuery(c.Query("max_items"), 50, 1, 200),
+	opts, err := parseStoreMetricsOptions(c, accountKey, 30, 50, 150)
+	if err != nil {
+		writeHubError(c, err)
+		return
 	}
+	_, _, _, amzProv := h.buildProviders()
 	metrics, err := amzProv.CollectStoreMetrics(ctx, opts)
 	if err != nil {
 		writeHubError(c, err)

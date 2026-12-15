@@ -265,8 +265,11 @@ export const marketplaceHubApi = {
     days = 30,
     maxItems = 50,
     tenantId?: number,
+    dateRange?: { dateFrom?: string; dateTo?: string },
   ): Promise<HubStoreMetricsReport> => {
     const params = new URLSearchParams({ days: String(days), max_items: String(maxItems) });
+    if (dateRange?.dateFrom) params.set('date_from', dateRange.dateFrom);
+    if (dateRange?.dateTo) params.set('date_to', dateRange.dateTo);
     const res = await fetch(`${HUB_BASE}/${marketplace}/metrics/overview?${params.toString()}`, {
       headers: getAdminHeaders(tenantId),
     });
@@ -279,12 +282,15 @@ export const marketplaceHubApi = {
     maxItems = 50,
     inline = false,
     tenantId?: number,
+    dateRange?: { dateFrom?: string; dateTo?: string },
   ): Promise<{ filename: string }> => {
     const params = new URLSearchParams({
       days: String(days),
       max_items: String(maxItems),
       inline: inline ? 'true' : 'false',
     });
+    if (dateRange?.dateFrom) params.set('date_from', dateRange.dateFrom);
+    if (dateRange?.dateTo) params.set('date_to', dateRange.dateTo);
     const res = await fetch(`${HUB_BASE}/${marketplace}/metrics/report.pdf?${params.toString()}`, {
       headers: getAdminHeaders(tenantId),
     });

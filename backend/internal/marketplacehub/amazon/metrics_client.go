@@ -208,12 +208,19 @@ func (p *Provider) SearchListingsItems(ctx context.Context, accountKey string, m
 }
 
 // GetOrdersRange calls GET /orders/v0/orders with NextToken pagination across the requested period.
-func (p *Provider) GetOrdersRange(ctx context.Context, accountKey string, from time.Time, maxOrders int) ([]AmazonOrder, error) {
+func (p *Provider) GetOrdersRange(ctx context.Context, accountKey string, from, to time.Time, maxOrders int) ([]AmazonOrder, error) {
 	if maxOrders <= 0 {
 		maxOrders = 200
 	}
 	marketplaceID := p.resolveMarketplaceID()
-	createdAfter := from.UTC().Format(time.RFC3339)
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	createdAfter := fromUTC.Format(time.RFC3339)
+	safeNow := time.Now().UTC().Add(-2 * time.Minute)
+	createdBefore := ""
+	if !toUTC.IsZero() && toUTC.Before(safeNow) {
+		createdBefore = toUTC.Format(time.RFC3339)
+	}
 
 	out := make([]AmazonOrder, 0, min(maxOrders, 50))
 	nextToken := ""
@@ -226,6 +233,9 @@ func (p *Provider) GetOrdersRange(ctx context.Context, accountKey string, from t
 		} else {
 			q.Set("MarketplaceIds", marketplaceID)
 			q.Set("CreatedAfter", createdAfter)
+			if createdBefore != "" {
+				q.Set("CreatedBefore", createdBefore)
+			}
 			q.Set("MaxResultsPerPage", "100")
 		}
 
@@ -268,6 +278,11 @@ func (p *Provider) GetOrdersRange(ctx context.Context, accountKey string, from t
 				continue
 			}
 			purchasedAt, _ := time.Parse(time.RFC3339, raw.PurchaseDate)
+			if !purchasedAt.IsZero() {
+				if purchasedAt.Before(fromUTC) || (!toUTC.IsZero() && purchasedAt.After(toUTC)) {
+					continue
+				}
+			}
 			amt, _ := strconv.ParseFloat(strings.TrimSpace(raw.OrderTotal.Amount), 64)
 			out = append(out, AmazonOrder{
 				AmazonOrderID:          strings.TrimSpace(raw.AmazonOrderID),
@@ -455,10 +470,19 @@ func applyHubTxBreakdowns(dst *OrderFinancials, nodes []amazonTxBreakdown, fallb
 // GetFinancialTransactionsRange calls GET /finances/2024-06-19/transactions for the period,
 // returning both RELEASED (e.g. MFNPostageFee / Easy Ship) and DEFERRED (e.g. DD7 Commission)
 // financial events aggregated per AmazonOrderId.
-func (p *Provider) GetFinancialTransactionsRange(ctx context.Context, accountKey string, from time.Time) map[string]OrderFinancials {
+func (p *Provider) GetFinancialTransactionsRange(ctx context.Context, accountKey string, from, to time.Time) map[string]OrderFinancials {
 	out := make(map[string]OrderFinancials)
 	marketplaceID := p.resolveMarketplaceID()
 	postedAfter := from.UTC().Format(time.RFC3339)
+	postedBefore := ""
+	safeNow := time.Now().UTC().Add(-2 * time.Minute)
+	if !to.IsZero() {
+		// Allow +14 days after the order end date so delayed settlement postings (DD7) are included.
+		bufferedEnd := to.UTC().AddDate(0, 0, 14)
+		if bufferedEnd.Before(safeNow) {
+			postedBefore = bufferedEnd.Format(time.RFC3339)
+		}
+	}
 	nextToken := ""
 	const maxPages = 10
 
@@ -468,6 +492,9 @@ func (p *Provider) GetFinancialTransactionsRange(ctx context.Context, accountKey
 			q.Set("nextToken", nextToken)
 		} else {
 			q.Set("postedAfter", postedAfter)
+			if postedBefore != "" {
+				q.Set("postedBefore", postedBefore)
+			}
 			q.Set("marketplaceId", marketplaceID)
 		}
 		res, err := p.doJSON(ctx, accountKey, http.MethodGet, "/finances/2024-06-19/transactions", q, nil)
@@ -653,8 +680,11 @@ func (p *Provider) GetOrderFinancialEvents(ctx context.Context, accountKey, orde
 // TryGetSalesAndTrafficReport checks for a recent completed GET_SALES_AND_TRAFFIC_REPORT document
 // (cached in BillingCacheStore when available) so sessions/page views enrich the report when the
 // Brand Analytics role is enabled, while remaining completely non-blocking and optional otherwise.
-func (p *Provider) TryGetSalesAndTrafficReport(ctx context.Context, accountKey string, days int) SalesTrafficSummary {
-	cacheKey := fmt.Sprintf("sales_traffic:%dd", days)
+func (p *Provider) TryGetSalesAndTrafficReport(ctx context.Context, accountKey string, rng domain.MetricsDateRange) SalesTrafficSummary {
+	cacheKey := fmt.Sprintf("sales_traffic:%dd", rng.Days)
+	if rng.IsCustom && rng.DateFrom != "" && rng.DateTo != "" {
+		cacheKey = fmt.Sprintf("sales_traffic:%s:%s", rng.DateFrom, rng.DateTo)
+	}
 	if cs, ok := p.store.(domain.BillingCacheStore); ok && !isLocalURL(p.cfg.APIBaseURL) {
 		if raw, hit := cs.GetBillingCache(ctx, domain.MarketplaceAmazon, cacheKey); hit {
 			var cached SalesTrafficSummary
@@ -683,10 +713,18 @@ func (p *Provider) TryGetSalesAndTrafficReport(ctx context.Context, accountKey s
 		}
 		if json.Unmarshal(res.RawBody, &listResp) == nil && len(listResp.Reports) > 0 {
 			for _, rep := range listResp.Reports {
-				if id := strings.TrimSpace(rep.ReportDocumentID); id != "" {
-					docID = id
-					break
+				id := strings.TrimSpace(rep.ReportDocumentID)
+				if id == "" {
+					continue
 				}
+				if rng.IsCustom && rng.DateFrom != "" && rng.DateTo != "" {
+					if !strings.HasPrefix(strings.TrimSpace(rep.DataStartTime), rng.DateFrom) ||
+						!strings.HasPrefix(strings.TrimSpace(rep.DataEndTime), rng.DateTo) {
+						continue
+					}
+				}
+				docID = id
+				break
 			}
 		}
 	}
@@ -694,9 +732,13 @@ func (p *Provider) TryGetSalesAndTrafficReport(ctx context.Context, accountKey s
 	// If no fresh DONE report exists yet, request one on-demand (when Brand Analytics is authorized)
 	// and poll briefly (up to ~24s) so first load populates real sessions & page views and caches them.
 	if docID == "" && !isLocalURL(p.cfg.APIBaseURL) {
-		now := time.Now().UTC()
-		startDate := now.AddDate(0, 0, -days).Format("2006-01-02")
-		endDate := now.Format("2006-01-02")
+		startDate := rng.DateFrom
+		endDate := rng.DateTo
+		if startDate == "" || endDate == "" {
+			now := time.Now().UTC()
+			startDate = now.AddDate(0, 0, -rng.Days).Format("2006-01-02")
+			endDate = now.Format("2006-01-02")
+		}
 		createBody := map[string]any{
 			"reportType":     "GET_SALES_AND_TRAFFIC_REPORT",
 			"marketplaceIds": []string{p.resolveMarketplaceID()},

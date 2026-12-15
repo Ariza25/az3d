@@ -21,13 +21,18 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	if accountKey == "" {
 		accountKey = "default"
 	}
-	days := opts.Days
-	if days <= 0 {
-		days = 30
+	now := time.Now().UTC()
+	rng, rngErr := domain.ResolveMetricsDateRange(now, opts.Days, opts.DateFrom, opts.DateTo, 150)
+	if rngErr != nil {
+		return domain.StoreMetricsReport{
+			Marketplace: domain.MarketplaceShopee,
+			AccountKey:  accountKey,
+			GeneratedAt: now,
+		}, rngErr
 	}
-	if days > 90 {
-		days = 90
-	}
+	days := rng.Days
+	from := rng.From
+	to := rng.To
 	maxItems := opts.MaxItems
 	if maxItems <= 0 {
 		maxItems = 100
@@ -36,14 +41,13 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		maxItems = 200
 	}
 
-	now := time.Now().UTC()
-	from := now.AddDate(0, 0, -days)
-
 	report := domain.StoreMetricsReport{
 		Marketplace: domain.MarketplaceShopee,
 		AccountKey:  accountKey,
 		GeneratedAt: now,
 		PeriodDays:  days,
+		DateFrom:    rng.DateFrom,
+		DateTo:      rng.DateTo,
 	}
 
 	st, err := p.AuthStatus(ctx, accountKey)
@@ -146,7 +150,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		bannedTotal = tot
 	})
 	runAsync(func() {
-		list, e := p.GetOrderListRange(ctx, accountKey, from, now, 300)
+		list, e := p.GetOrderListRange(ctx, accountKey, from, to, 500)
 		if e != nil {
 			addWarn("Falha ao listar pedidos do período (get_order_list): " + e.Error())
 			return
@@ -220,11 +224,11 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	// Hydrate variation-based listings (has_model=true) with real summed stock & price via get_model_list.
 	p.HydrateItemsWithModelInfo(ctx, accountKey, baseItems)
 
-	// Enrich up to 60 paid orders concurrently (max 5 workers) with real Shopee Escrow fees & net payout.
+	// Enrich paid orders concurrently (max 5 workers) with real Shopee Escrow fees & net payout.
 	enrichShopeeOrdersEscrow(ctx, p, accountKey, orderDetails)
 
 	// Aggregate orders & daily order series (separating seller-fault vs buyer/unpaid cancellations).
-	salesMetrics, itemSalesMap, dailyOrders, cancelStats := buildShopeeSales(orderDetails, orderSummaries, from, now)
+	salesMetrics, itemSalesMap, dailyOrders, cancelStats := buildShopeeSales(orderDetails, orderSummaries, from, to)
 
 	// Build listing metrics.
 	bannedSet := make(map[int64]bool, len(bannedIDs))
@@ -487,7 +491,7 @@ type shopeeItemSales struct {
 }
 
 func enrichShopeeOrdersEscrow(ctx context.Context, p *Provider, accountKey string, details []OrderDetail) {
-	const maxEscrowOrders = 60
+	const maxEscrowOrders = 250
 	const maxWorkers = 5
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
@@ -507,18 +511,65 @@ func enrichShopeeOrdersEscrow(ctx context.Context, p *Provider, accountKey strin
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			escrow, fees, ship, disc, ok := p.GetOrderEscrowDetail(ctx, accountKey, details[idx].OrderSN)
-			if !ok {
+			summary := p.GetOrderEscrowSummary(ctx, accountKey, details[idx].OrderSN)
+			if !summary.Loaded {
 				return
 			}
 			details[idx].EscrowLoaded = true
-			details[idx].EscrowAmount = escrow
-			details[idx].SellerSaleFees = fees
-			details[idx].SellerShippingCost = ship
-			details[idx].SellerDiscountTotal = disc
+			details[idx].EscrowAmount = summary.EscrowAmount
+			details[idx].EscrowProductGross = summary.ProductGross
+			details[idx].SellerSaleFees = summary.SaleFees
+			details[idx].SellerShippingCost = summary.ShippingCost
+			details[idx].SellerDiscountTotal = summary.SellerDiscounts
 		}()
 	}
 	wg.Wait()
+}
+
+// reconcileShopeeOrderCosts ensures product gross revenue minus itemized marketplace costs
+// (fees + shipping + seller discounts) reconciles cleanly with Shopee's official escrow_amount,
+// avoiding double-deducted vouchers or buyer-paid shipping distortion.
+func reconcileShopeeOrderCosts(orderGross, escrowAmount, fees, ship, disc float64, escrowLoaded bool) (float64, float64, float64, float64) {
+	if !escrowLoaded || escrowAmount <= 0 {
+		return orderGross, fees, ship, disc
+	}
+	if orderGross < escrowAmount {
+		// Rare case where item list was empty and TotalAmount was already post-voucher/subsidized:
+		// restore implied product gross so NetRevenue == escrowAmount.
+		orderGross = round2(escrowAmount + fees + ship)
+		disc = 0
+		return orderGross, fees, ship, disc
+	}
+
+	targetCosts := round2(orderGross - escrowAmount)
+	itemized := round2(fees + ship + disc)
+	diff := round2(itemized - targetCosts)
+	if math.Abs(diff) <= 0.01 {
+		return orderGross, fees, ship, disc
+	}
+	if diff > 0 {
+		// Trim double-counted discounts first (e.g. voucher_from_seller already reflected in TotalAmount),
+		// then shipping rebates, then fee adjustments.
+		if disc > 0 {
+			trim := math.Min(disc, diff)
+			disc = round2(disc - trim)
+			diff = round2(diff - trim)
+		}
+		if diff > 0 && ship > 0 {
+			trim := math.Min(ship, diff)
+			ship = round2(ship - trim)
+			diff = round2(diff - trim)
+		}
+		if diff > 0 && fees > 0 {
+			trim := math.Min(fees, diff)
+			fees = round2(fees - trim)
+		}
+	} else {
+		// Additional Shopee-side deductions (e.g. escrow_tax, extra campaign/processing fees)
+		// not broken out in the primary fee fields.
+		fees = round2(fees + (-diff))
+	}
+	return orderGross, fees, ship, disc
 }
 
 func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to time.Time) (domain.SalesMetrics, map[int64]*shopeeItemSales, []domain.DailyVisitsPoint, shopeeCancelStats) {
@@ -531,8 +582,11 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 	perItem := make(map[int64]*shopeeItemSales)
 	byDay := make(map[string]int)
 
+	brt := time.FixedZone("BRT", -3*3600)
+	fromDay := time.Date(from.In(brt).Year(), from.In(brt).Month(), from.In(brt).Day(), 0, 0, 0, 0, brt)
+	toDay := time.Date(to.In(brt).Year(), to.In(brt).Month(), to.In(brt).Day(), 0, 0, 0, 0, brt)
 	// Pre-populate daily buckets for smooth chart rendering.
-	for d := from.UTC().Truncate(24 * time.Hour); !d.After(to.UTC()); d = d.AddDate(0, 0, 1) {
+	for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
 		byDay[d.Format("2006-01-02")] = 0
 	}
 
@@ -552,17 +606,6 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 			continue
 		}
 		out.PaidOrders++
-		out.GrossRevenue += o.TotalAmount
-		if o.EscrowLoaded {
-			out.TotalSaleFees += o.SellerSaleFees
-			out.TotalShippingCost += o.SellerShippingCost
-			out.TotalDiscounts += o.SellerDiscountTotal
-		}
-
-		if o.CreateTime > 0 {
-			day := time.Unix(o.CreateTime, 0).UTC().Format("2006-01-02")
-			byDay[day]++
-		}
 
 		itemsGross := 0.0
 		for _, it := range o.ItemList {
@@ -575,6 +618,38 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 				price = it.ModelOriginalPrice
 			}
 			itemsGross += price * float64(qty)
+		}
+
+		// Prefer item selling subtotal (excludes buyer-paid shipping and pre-voucher) so
+		// seller vouchers are never double-deducted and buyer shipping does not distort revenue.
+		orderGross := itemsGross
+		if orderGross <= 0 && o.EscrowLoaded && o.EscrowProductGross > 0 {
+			orderGross = o.EscrowProductGross
+		}
+		if orderGross <= 0 {
+			orderGross = o.TotalAmount
+		}
+
+		orderFees, orderShip, orderDisc := 0.0, 0.0, 0.0
+		if o.EscrowLoaded {
+			orderGross, orderFees, orderShip, orderDisc = reconcileShopeeOrderCosts(
+				orderGross,
+				o.EscrowAmount,
+				o.SellerSaleFees,
+				o.SellerShippingCost,
+				o.SellerDiscountTotal,
+				true,
+			)
+		}
+
+		out.GrossRevenue += orderGross
+		out.TotalSaleFees += orderFees
+		out.TotalShippingCost += orderShip
+		out.TotalDiscounts += orderDisc
+
+		if o.CreateTime > 0 {
+			day := time.Unix(o.CreateTime, 0).In(brt).Format("2006-01-02")
+			byDay[day]++
 		}
 
 		seenInOrder := make(map[int64]bool)
@@ -611,9 +686,9 @@ func buildShopeeSales(details []OrderDetail, summaries []OrderSummary, from, to 
 			agg.Units += qty
 			agg.Revenue += lineGross
 			if o.EscrowLoaded {
-				agg.SaleFees += o.SellerSaleFees * share
-				agg.ShippingCost += o.SellerShippingCost * share
-				agg.Discounts += o.SellerDiscountTotal * share
+				agg.SaleFees += orderFees * share
+				agg.ShippingCost += orderShip * share
+				agg.Discounts += orderDisc * share
 			}
 		}
 	}

@@ -5,6 +5,7 @@ import {
   ArrowUpDown,
   Award,
   BarChart3,
+  Calendar,
   ChevronLeft,
   ChevronRight,
   Coins,
@@ -46,6 +47,7 @@ import {
   channelLabel,
   channelShortLabel,
   consolidateStoreReports,
+  formatReputationSalesPeriod,
 } from './marketplace-reports/consolidateReports';
 import { ListingCostModal } from './marketplace-reports/ListingCostModal';
 import { FixedCostsModal } from './marketplace-reports/FixedCostsModal';
@@ -59,6 +61,125 @@ const currencyBRL = (val: number, currency = 'BRL') =>
   new Intl.NumberFormat('pt-BR', { style: 'currency', currency: currency || 'BRL' }).format(val || 0);
 
 const numberBR = (val: number) => new Intl.NumberFormat('pt-BR').format(val || 0);
+
+const MAX_CUSTOM_RANGE_DAYS = 150;
+
+type PeriodPresetValue = '7' | '15' | '30' | '60' | '90' | '120' | '150' | 'this_month' | 'last_month' | 'custom';
+
+interface TemporalPlainDateLike {
+  year: number;
+  month: number;
+  day: number;
+  add(duration: { days?: number; months?: number }): TemporalPlainDateLike;
+  until(other: TemporalPlainDateLike, options?: { largestUnit?: string }): { days: number };
+  toString(): string;
+}
+
+const getTemporalPlainDate = (): {
+  Now?: { plainDateISO: () => TemporalPlainDateLike };
+  PlainDate?: { from: (val: string | { year: number; month: number; day: number }) => TemporalPlainDateLike };
+} | null => {
+  const t = (globalThis as { Temporal?: any }).Temporal;
+  return t && typeof t.PlainDate?.from === 'function' ? t : null;
+};
+
+const pad2 = (n: number) => String(n).padStart(2, '0');
+
+const parseISODateParts = (iso: string): [number, number, number] | null => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return [y, mo, d];
+};
+
+const todayLocalISODate = (): string => {
+  const t = getTemporalPlainDate();
+  if (t?.Now?.plainDateISO) {
+    return t.Now.plainDateISO().toString();
+  }
+  const now = new Date();
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+};
+
+const shiftISODate = (iso: string, deltaDays: number): string => {
+  const t = getTemporalPlainDate();
+  if (t?.PlainDate) {
+    try {
+      return t.PlainDate.from(iso).add({ days: deltaDays }).toString();
+    } catch {
+      // fall through to integer UTC calendar math
+    }
+  }
+  const parts = parseISODateParts(iso);
+  if (!parts) return iso;
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + deltaDays));
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+};
+
+const diffISODaysInclusive = (fromISO: string, toISO: string): number => {
+  const t = getTemporalPlainDate();
+  if (t?.PlainDate) {
+    try {
+      const a = t.PlainDate.from(fromISO);
+      const b = t.PlainDate.from(toISO);
+      return a.until(b, { largestUnit: 'day' }).days + 1;
+    } catch {
+      // fall through
+    }
+  }
+  const a = parseISODateParts(fromISO);
+  const b = parseISODateParts(toISO);
+  if (!a || !b) return 0;
+  const msA = Date.UTC(a[0], a[1] - 1, a[2]);
+  const msB = Date.UTC(b[0], b[1] - 1, b[2]);
+  return Math.round((msB - msA) / 86_400_000) + 1;
+};
+
+const monthRangeISO = (offsetMonths: 0 | -1): { dateFrom: string; dateTo: string } => {
+  const today = todayLocalISODate();
+  const parts = parseISODateParts(today) || [2026, 1, 1];
+  const [y, mo] = parts;
+  if (offsetMonths === 0) {
+    return { dateFrom: `${y}-${pad2(mo)}-01`, dateTo: today };
+  }
+  const prevFirst = new Date(Date.UTC(y, mo - 2, 1));
+  const prevLast = new Date(Date.UTC(y, mo - 1, 0));
+  return {
+    dateFrom: `${prevFirst.getUTCFullYear()}-${pad2(prevFirst.getUTCMonth() + 1)}-01`,
+    dateTo: `${prevLast.getUTCFullYear()}-${pad2(prevLast.getUTCMonth() + 1)}-${pad2(prevLast.getUTCDate())}`,
+  };
+};
+
+const formatISODateBR = (iso?: string): string => {
+  if (!iso) return '';
+  const parts = parseISODateParts(iso);
+  if (!parts) return iso;
+  return `${pad2(parts[2])}/${pad2(parts[1])}/${parts[0]}`;
+};
+
+const formatISODateShortBR = (iso?: string): string => {
+  if (!iso) return '';
+  const parts = parseISODateParts(iso);
+  if (!parts) return iso;
+  return `${pad2(parts[2])}/${pad2(parts[1])}`;
+};
+
+const formatReportPeriodLabel = (report: HubStoreMetricsReport): string => {
+  if (report.date_from && report.date_to) {
+    return `${formatISODateBR(report.date_from)} a ${formatISODateBR(report.date_to)} · ${report.period_days}d`;
+  }
+  return `${report.period_days} dias`;
+};
+
+const formatReportShortBadge = (report: HubStoreMetricsReport): string => {
+  if (report.date_from && report.date_to) {
+    return `${formatISODateShortBR(report.date_from)}–${formatISODateShortBR(report.date_to)}`;
+  }
+  return `${report.period_days}d`;
+};
 
 const PRIORITY_STYLES: Record<string, { label: string; cls: string }> = {
   critica: {
@@ -217,9 +338,56 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   onMessage,
 }) => {
   const uid = useId();
+  const todayISO = todayLocalISODate();
   const [marketplace, setMarketplace] = useState<HubReportChannelID>('mercadolivre');
-  const [days, setDays] = useState(30);
+  const [periodPreset, setPeriodPreset] = useState<PeriodPresetValue>('30');
+  const [customDateFrom, setCustomDateFrom] = useState<string>(() => shiftISODate(todayLocalISODate(), -29));
+  const [customDateTo, setCustomDateTo] = useState<string>(() => todayLocalISODate());
+  const [dateRangeTouched, setDateRangeTouched] = useState(false);
   const [maxItems, setMaxItems] = useState(50);
+  const dateFromInputRef = useRef<HTMLInputElement | null>(null);
+  const dateToInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isDateRangeMode = periodPreset === 'custom' || periodPreset === 'this_month' || periodPreset === 'last_month';
+  const customSpanDays = useMemo(
+    () => (isDateRangeMode ? diffISODaysInclusive(customDateFrom, customDateTo) : 0),
+    [isDateRangeMode, customDateFrom, customDateTo],
+  );
+
+  const dateRangeValidationError = useMemo<string | null>(() => {
+    if (!isDateRangeMode) return null;
+    if (!customDateFrom || !customDateTo) {
+      return 'Informe a data inicial e a data final.';
+    }
+    if (!parseISODateParts(customDateFrom) || !parseISODateParts(customDateTo)) {
+      return 'Formato de data inválido.';
+    }
+    if (customDateFrom > customDateTo) {
+      return 'A data inicial deve ser anterior ou igual à data final.';
+    }
+    if (customDateFrom > todayISO) {
+      return 'A data inicial não pode estar no futuro.';
+    }
+    if (customSpanDays > MAX_CUSTOM_RANGE_DAYS) {
+      return `O período personalizado permite até ${MAX_CUSTOM_RANGE_DAYS} dias (selecionado: ${customSpanDays} dias).`;
+    }
+    return null;
+  }, [isDateRangeMode, customDateFrom, customDateTo, todayISO, customSpanDays]);
+
+  const days = useMemo(() => {
+    if (isDateRangeMode) {
+      return Math.min(Math.max(customSpanDays || 30, 1), MAX_CUSTOM_RANGE_DAYS);
+    }
+    return Number(periodPreset) || 30;
+  }, [isDateRangeMode, customSpanDays, periodPreset]);
+
+  const activeDateRange = useMemo(
+    () =>
+      isDateRangeMode && customDateFrom && customDateTo
+        ? { dateFrom: customDateFrom, dateTo: customDateTo > todayISO ? todayISO : customDateTo }
+        : undefined,
+    [isDateRangeMode, customDateFrom, customDateTo, todayISO],
+  );
 
   const [report, setReport] = useState<HubStoreMetricsReport | null>(null);
   const [channelBreakdown, setChannelBreakdown] = useState<ChannelBreakdownRow[]>([]);
@@ -253,7 +421,38 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
   const [attnPage, setAttnPage] = useState(1);
   const [attnPageSize, setAttnPageSize] = useState<number>(10);
 
-  const filterKey = `${days}:${maxItems}`;
+  const filterKey = isDateRangeMode
+    ? `range:${activeDateRange?.dateFrom || ''}:${activeDateRange?.dateTo || ''}:${maxItems}`
+    : `${days}d:${maxItems}`;
+
+  const handlePeriodPresetChange = (next: PeriodPresetValue) => {
+    setPeriodPreset(next);
+    setDateRangeTouched(false);
+    if (next === 'this_month') {
+      const r = monthRangeISO(0);
+      setCustomDateFrom(r.dateFrom);
+      setCustomDateTo(r.dateTo);
+    } else if (next === 'last_month') {
+      const r = monthRangeISO(-1);
+      setCustomDateFrom(r.dateFrom);
+      setCustomDateTo(r.dateTo);
+    } else if (next === 'custom' && (!customDateFrom || !customDateTo)) {
+      setCustomDateFrom(shiftISODate(todayISO, -29));
+      setCustomDateTo(todayISO);
+    }
+  };
+
+  const validateBeforeSubmit = (): boolean => {
+    if (!dateRangeValidationError) return true;
+    setDateRangeTouched(true);
+    if (!customDateFrom || customDateFrom > customDateTo || customDateFrom > todayISO) {
+      dateFromInputRef.current?.focus();
+    } else {
+      dateToInputRef.current?.focus();
+    }
+    onMessage({ type: 'error', text: dateRangeValidationError });
+    return false;
+  };
 
   useEffect(() => {
     setPerfPage(1);
@@ -287,7 +486,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         (r): r is HubStoreMetricsReport => Boolean(r),
       );
       if (list.length > 0) {
-        const merged = consolidateStoreReports(list, days);
+        const merged = consolidateStoreReports(list, days, [], activeDateRange);
         setReport((curr) => ({
           ...merged.report,
           generated_at: curr?.generated_at || merged.report.generated_at,
@@ -315,7 +514,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         (r): r is HubStoreMetricsReport => Boolean(r),
       );
       if (available.length >= 2) {
-        const merged = consolidateStoreReports(available, days);
+        const merged = consolidateStoreReports(available, days, [], activeDateRange);
         setReport(merged.report);
         setChannelBreakdown(merged.channels);
       }
@@ -582,9 +781,9 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   const fetchConsolidatedOverview = async () => {
     const [mlRes, shRes, amzRes] = await Promise.allSettled([
-      api.getHubStoreMetrics('mercadolivre', days, maxItems, tenantId),
-      api.getHubStoreMetrics('shopee', days, maxItems, tenantId),
-      api.getHubStoreMetrics('amazon', days, maxItems, tenantId),
+      api.getHubStoreMetrics('mercadolivre', days, maxItems, tenantId, activeDateRange),
+      api.getHubStoreMetrics('shopee', days, maxItems, tenantId, activeDateRange),
+      api.getHubStoreMetrics('amazon', days, maxItems, tenantId, activeDateRange),
     ]);
 
     const collected: HubStoreMetricsReport[] = [];
@@ -634,11 +833,12 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
       },
     }));
 
-    return consolidateStoreReports(collected, days, extraWarnings);
+    return consolidateStoreReports(collected, days, extraWarnings, activeDateRange);
   };
 
   const handleLoadOverview = async () => {
     if (!tenantId) return;
+    if (!validateBeforeSubmit()) return;
     setBusy('overview');
     try {
       if (marketplace === 'all') {
@@ -651,7 +851,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
           text: `Diagnóstico consolidado atualizado: ${channelList} (${merged.report.catalog.analyzed_items} anúncios analisados).`,
         });
       } else {
-        const data = await api.getHubStoreMetrics(marketplace, days, maxItems, tenantId);
+        const data = await api.getHubStoreMetrics(marketplace, days, maxItems, tenantId, activeDateRange);
         setReport(data);
         setChannelBreakdown([]);
         setChannelSnapshots((prev) => ({
@@ -675,10 +875,14 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
 
   const handleExportPDF = async (inline: boolean) => {
     if (!tenantId) return;
+    if (!validateBeforeSubmit()) return;
     setBusy(inline ? 'preview_pdf' : 'download_pdf');
     try {
+      const snapshotMatchesRange = isDateRangeMode
+        ? report?.date_from === activeDateRange?.dateFrom && report?.date_to === activeDateRange?.dateTo
+        : report?.period_days === days;
       const hasMatchingSnapshot =
-        report && report.marketplace === marketplace && report.period_days === days;
+        Boolean(report) && report!.marketplace === marketplace && snapshotMatchesRange;
 
       let result: { filename: string };
       if (marketplace === 'all') {
@@ -692,8 +896,8 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
         result = await api.renderHubStoreMetricsPDFFromSnapshot('all', consolidatedReport, inline, tenantId);
       } else {
         result = hasMatchingSnapshot
-          ? await api.renderHubStoreMetricsPDFFromSnapshot(marketplace, report, inline, tenantId)
-          : await api.downloadHubStoreMetricsPDF(marketplace, days, maxItems, inline, tenantId);
+          ? await api.renderHubStoreMetricsPDFFromSnapshot(marketplace, report!, inline, tenantId)
+          : await api.downloadHubStoreMetricsPDF(marketplace, days, maxItems, inline, tenantId, activeDateRange);
       }
       onMessage({
         type: 'success',
@@ -775,82 +979,185 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-end gap-3 border-t border-slate-100 pt-4 dark:border-chumbo-800">
-          <div className="space-y-1">
-            <label htmlFor={`${uid}-days`} className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
-              Janela de análise
-            </label>
-            <select
-              id={`${uid}-days`}
-              value={days}
-              onChange={(e) => setDays(Number(e.target.value))}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
-            >
-              <option value={7}>Últimos 7 dias</option>
-              <option value={15}>Últimos 15 dias</option>
-              <option value={30}>Últimos 30 dias</option>
-              <option value={60}>Últimos 60 dias</option>
-              <option value={90}>Últimos 90 dias</option>
-            </select>
-          </div>
+        <search aria-label="Filtros do diagnóstico da loja">
+          <form
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleLoadOverview();
+            }}
+            className="mt-4 space-y-3 border-t border-slate-100 pt-4 dark:border-chumbo-800"
+          >
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="space-y-1">
+                <label htmlFor={`${uid}-days`} className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                  Janela de análise
+                </label>
+                <select
+                  id={`${uid}-days`}
+                  name="period_preset"
+                  value={periodPreset}
+                  onChange={(e) => handlePeriodPresetChange(e.target.value as PeriodPresetValue)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                >
+                  <option value="7">Últimos 7 dias</option>
+                  <option value="15">Últimos 15 dias</option>
+                  <option value="30">Últimos 30 dias</option>
+                  <option value="60">Últimos 60 dias</option>
+                  <option value="90">Últimos 90 dias</option>
+                  <option value="120">Últimos 120 dias</option>
+                  <option value="150">Últimos 150 dias</option>
+                  <option value="this_month">Mês atual</option>
+                  <option value="last_month">Mês anterior</option>
+                  <option value="custom">Período personalizado…</option>
+                </select>
+              </div>
 
-          <div className="space-y-1">
-            <label htmlFor={`${uid}-max`} className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
-              Anúncios detalhados
-            </label>
-            <select
-              id={`${uid}-max`}
-              value={maxItems}
-              onChange={(e) => setMaxItems(Number(e.target.value))}
-              className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
-            >
-              <option value={25}>Até 25 anúncios (mais rápido)</option>
-              <option value={50}>Até 50 anúncios (recomendado)</option>
-              <option value={100}>Até 100 anúncios</option>
-            </select>
-          </div>
+              {isDateRangeMode && (
+                <fieldset className="flex flex-wrap items-end gap-2.5">
+                  <legend className="sr-only">Selecionar intervalo de datas personalizado</legend>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={`${uid}-date-from`}
+                      className="flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-400"
+                    >
+                      <Calendar className="h-3 w-3 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                      <span>Data inicial</span>
+                    </label>
+                    <input
+                      ref={dateFromInputRef}
+                      id={`${uid}-date-from`}
+                      name="date_from"
+                      type="date"
+                      required
+                      value={customDateFrom}
+                      max={customDateTo && customDateTo <= todayISO ? customDateTo : todayISO}
+                      aria-invalid={dateRangeTouched && dateRangeValidationError ? 'true' : 'false'}
+                      aria-describedby={dateRangeTouched && dateRangeValidationError ? `${uid}-date-error` : undefined}
+                      onBlur={() => setDateRangeTouched(true)}
+                      onChange={(e) => {
+                        setCustomDateFrom(e.target.value);
+                        if (periodPreset !== 'custom') setPeriodPreset('custom');
+                      }}
+                      className={`rounded-xl border bg-white px-3 py-2 text-xs font-semibold tabular-nums text-slate-900 dark:bg-chumbo-950 dark:text-white ${
+                        dateRangeTouched && dateRangeValidationError
+                          ? 'border-rose-500 dark:border-rose-400'
+                          : 'border-slate-300 dark:border-chumbo-700'
+                      }`}
+                    />
+                  </div>
 
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleLoadOverview()}
-              disabled={busy !== null}
-              className="inline-flex items-center gap-2 rounded-xl bg-cyan-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-cyan-700 disabled:opacity-50 dark:bg-laser-400 dark:text-chumbo-950 dark:hover:bg-laser-300"
-            >
-              <RefreshCw className={`h-4 w-4 ${busy === 'overview' ? 'animate-spin' : ''}`} />
-              {busy === 'overview' ? 'Coletando métricas...' : 'Gerar Diagnóstico'}
-            </button>
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={`${uid}-date-to`}
+                      className="flex items-center gap-1 text-[11px] font-bold text-slate-600 dark:text-slate-400"
+                    >
+                      <Calendar className="h-3 w-3 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                      <span>Data final</span>
+                    </label>
+                    <input
+                      ref={dateToInputRef}
+                      id={`${uid}-date-to`}
+                      name="date_to"
+                      type="date"
+                      required
+                      value={customDateTo}
+                      min={customDateFrom || undefined}
+                      max={todayISO}
+                      aria-invalid={dateRangeTouched && dateRangeValidationError ? 'true' : 'false'}
+                      aria-describedby={dateRangeTouched && dateRangeValidationError ? `${uid}-date-error` : undefined}
+                      onBlur={() => setDateRangeTouched(true)}
+                      onChange={(e) => {
+                        setCustomDateTo(e.target.value);
+                        if (periodPreset !== 'custom') setPeriodPreset('custom');
+                      }}
+                      className={`rounded-xl border bg-white px-3 py-2 text-xs font-semibold tabular-nums text-slate-900 dark:bg-chumbo-950 dark:text-white ${
+                        dateRangeTouched && dateRangeValidationError
+                          ? 'border-rose-500 dark:border-rose-400'
+                          : 'border-slate-300 dark:border-chumbo-700'
+                      }`}
+                    />
+                  </div>
 
-            <button
-              type="button"
-              onClick={() => void handleExportPDF(false)}
-              disabled={busy !== null}
-              className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
-            >
-              <Download className="h-4 w-4" />
-              {busy === 'download_pdf' ? 'Gerando PDF...' : 'Baixar PDF Executivo'}
-            </button>
+                  {!dateRangeValidationError && customSpanDays > 0 && (
+                    <span className="inline-flex items-center rounded-xl border border-cyan-200 bg-cyan-50 px-2.5 py-2 text-[11px] font-bold tabular-nums text-cyan-800 dark:border-laser-400/30 dark:bg-laser-400/10 dark:text-laser-300">
+                      {customSpanDays} {customSpanDays === 1 ? 'dia' : 'dias'}
+                    </span>
+                  )}
+                </fieldset>
+              )}
 
-            <button
-              type="button"
-              onClick={() => void handleExportPDF(true)}
-              disabled={busy !== null}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-200 dark:hover:bg-chumbo-700"
-            >
-              <Eye className="h-4 w-4" />
-              {busy === 'preview_pdf' ? 'Abrindo...' : 'Visualizar PDF'}
-            </button>
+              <div className="space-y-1">
+                <label htmlFor={`${uid}-max`} className="block text-[11px] font-bold text-slate-600 dark:text-slate-400">
+                  Anúncios detalhados
+                </label>
+                <select
+                  id={`${uid}-max`}
+                  name="max_items"
+                  value={maxItems}
+                  onChange={(e) => setMaxItems(Number(e.target.value))}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-900 dark:border-chumbo-700 dark:bg-chumbo-950 dark:text-white"
+                >
+                  <option value={25}>Até 25 anúncios (mais rápido)</option>
+                  <option value={50}>Até 50 anúncios (recomendado)</option>
+                  <option value={100}>Até 100 anúncios</option>
+                </select>
+              </div>
 
-            <button
-              type="button"
-              onClick={() => setFixedCostsOpen(true)}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-200 dark:hover:bg-chumbo-700"
-            >
-              <Receipt className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
-              Custos Fixos
-            </button>
-          </div>
-        </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="submit"
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-2 rounded-xl bg-cyan-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-cyan-700 disabled:opacity-50 dark:bg-laser-400 dark:text-chumbo-950 dark:hover:bg-laser-300"
+                >
+                  <RefreshCw className={`h-4 w-4 ${busy === 'overview' ? 'animate-spin' : ''}`} aria-hidden="true" />
+                  {busy === 'overview' ? 'Coletando métricas...' : 'Gerar Diagnóstico'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleExportPDF(false)}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-extrabold text-white shadow-sm transition hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Download className="h-4 w-4" aria-hidden="true" />
+                  {busy === 'download_pdf' ? 'Gerando PDF...' : 'Baixar PDF Executivo'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleExportPDF(true)}
+                  disabled={busy !== null}
+                  className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 disabled:opacity-50 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-200 dark:hover:bg-chumbo-700"
+                >
+                  <Eye className="h-4 w-4" aria-hidden="true" />
+                  {busy === 'preview_pdf' ? 'Abrindo...' : 'Visualizar PDF'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setFixedCostsOpen(true)}
+                  className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 transition hover:bg-slate-100 dark:border-chumbo-700 dark:bg-chumbo-800 dark:text-slate-200 dark:hover:bg-chumbo-700"
+                >
+                  <Receipt className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
+                  Custos Fixos
+                </button>
+              </div>
+            </div>
+
+            {dateRangeTouched && dateRangeValidationError && (
+              <p
+                id={`${uid}-date-error`}
+                role="alert"
+                aria-live="polite"
+                className="flex items-center gap-1.5 text-xs font-semibold text-rose-600 dark:text-rose-400"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{dateRangeValidationError}</span>
+              </p>
+            )}
+          </form>
+        </search>
       </section>
 
       {!report ? (
@@ -972,7 +1279,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h3 className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                   <Wallet className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                  Visão Macro Financeira da Conta ({report.period_days} dias)
+                  Visão Macro Financeira da Conta ({formatReportPeriodLabel(report)})
                 </h3>
                 <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                   {report.sales.data_source === 'az3d_synced_orders' && (
@@ -1003,7 +1310,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/60">
                   <div className="flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400">
-                    <span>Faturamento Bruto ({report.period_days}d)</span>
+                    <span>Faturamento Bruto ({formatReportShortBadge(report)})</span>
                     <ShoppingBag className="h-4 w-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                   </div>
                   <p className="mt-2 text-xl font-black tabular-nums text-slate-900 dark:text-white">
@@ -1143,7 +1450,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                     {numberBR(report.seller.historic_completed)} vendas
                   </p>
                   <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                    Janela reputação ({report.seller.sales_period || '60d'}):{' '}
+                    Janela reputação ({formatReputationSalesPeriod(report.seller.sales_period) || '60d'}):{' '}
                     <strong>{numberBR(report.seller.sales_completed)}</strong> concluídas
                   </p>
                   <p className="mt-0.5 text-[10px] text-slate-400 dark:text-slate-500">
@@ -1197,7 +1504,7 @@ export const MarketplaceReportsPanel: React.FC<MarketplaceReportsPanelProps> = (
                     <div>
                       <h3 className="flex items-center gap-2 text-sm font-extrabold text-slate-900 dark:text-white">
                         <Layers className="h-4 w-4 text-cyan-600 dark:text-laser-400" aria-hidden="true" />
-                        Comparativo Consolidado por Marketplace ({report.period_days} dias)
+                        Comparativo Consolidado por Marketplace ({formatReportPeriodLabel(report)})
                       </h3>
                       <p className="text-[11px] text-slate-500 dark:text-slate-400">
                         Soma das vendas, repasses, taxas e visitas de cada canal no período selecionado.

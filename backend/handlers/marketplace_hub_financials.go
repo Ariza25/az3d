@@ -40,14 +40,22 @@ func enrichStoreMetricsWithAZ3DFinancials(db *gorm.DB, tenantID uint, report *hu
 		if now.IsZero() {
 			now = time.Now().UTC()
 		}
-		days := report.PeriodDays
-		if days <= 0 {
-			days = 30
+		rng, rngErr := hubdomain.ResolveMetricsDateRange(now, report.PeriodDays, report.DateFrom, report.DateTo, 150)
+		var fromCutoff, toCutoff time.Time
+		if rngErr == nil {
+			fromCutoff = rng.From
+			toCutoff = rng.To
+		} else {
+			days := report.PeriodDays
+			if days <= 0 {
+				days = 30
+			}
+			fromCutoff = now.AddDate(0, 0, -days)
+			toCutoff = now
 		}
-		cutoff := now.AddDate(0, 0, -days)
 		var extOrders []models.ExternalMarketplaceOrder
 		if err := db.Preload("Items").
-			Where("tenant_id = ? AND provider = ? AND ordered_at >= ?", tenantID, provider, cutoff).
+			Where("tenant_id = ? AND provider = ? AND ordered_at >= ? AND ordered_at <= ?", tenantID, provider, fromCutoff, toCutoff).
 			Find(&extOrders).Error; err == nil && len(extOrders) > 0 {
 			applySyncedOrdersToReport(report, extOrders)
 		}
@@ -331,18 +339,35 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 		if orderGross <= 0 {
 			orderGross = itemsGross
 		}
-		s.GrossRevenue += orderGross
+		orderFees := itemsFeeSum
 		if o.MarketplaceFees > 0 {
-			s.TotalSaleFees += o.MarketplaceFees
-		} else {
-			s.TotalSaleFees += itemsFeeSum
+			orderFees = o.MarketplaceFees
 		}
-		s.TotalShippingCost += o.ShippingCost
+		orderShip := o.ShippingCost
+		orderDisc := itemsDiscSum
 		if o.DiscountAmount > 0 {
-			s.TotalDiscounts += o.DiscountAmount
-		} else {
-			s.TotalDiscounts += itemsDiscSum
+			orderDisc = o.DiscountAmount
 		}
+		// Prevent double-deducting seller discounts that are already reflected in GrossAmount
+		// (e.g. ML synced orders store NetAmount = GrossAmount - MarketplaceFees - ShippingCost,
+		// and Shopee synced orders store NetAmount = EscrowAmount).
+		if o.NetAmount > 0 && orderGross >= o.NetAmount {
+			impliedTotalCosts := orderGross - o.NetAmount
+			if orderFees+orderShip+orderDisc > impliedTotalCosts+0.02 {
+				remainingForDisc := impliedTotalCosts - orderFees - orderShip
+				if remainingForDisc < 0 {
+					remainingForDisc = 0
+				}
+				if orderDisc > remainingForDisc {
+					orderDisc = remainingForDisc
+				}
+			}
+		}
+
+		s.GrossRevenue += orderGross
+		s.TotalSaleFees += orderFees
+		s.TotalShippingCost += orderShip
+		s.TotalDiscounts += orderDisc
 
 		seenInOrder := make(map[string]bool)
 		seenSKUInOrder := make(map[string]bool)
@@ -368,14 +393,18 @@ func applySyncedOrdersToReport(report *hubdomain.StoreMetricsReport, extOrders [
 				share = 1.0 / float64(len(o.Items))
 			}
 			fee := it.FeeAmount
-			if itemsFeeSum <= 0 && o.MarketplaceFees > 0 {
-				fee = o.MarketplaceFees * share
+			if itemsFeeSum <= 0 && orderFees > 0 {
+				fee = orderFees * share
 			}
 			disc := it.DiscountAmount
-			if itemsDiscSum <= 0 && o.DiscountAmount > 0 {
-				disc = o.DiscountAmount * share
+			if orderDisc <= 0 {
+				disc = 0
+			} else if itemsDiscSum > 0 && orderDisc < itemsDiscSum {
+				disc = it.DiscountAmount * (orderDisc / itemsDiscSum)
+			} else if itemsDiscSum <= 0 && orderDisc > 0 {
+				disc = orderDisc * share
 			}
-			ship := o.ShippingCost * share
+			ship := orderShip * share
 
 			if extID != "" {
 				agg, ok := perItem[extID]

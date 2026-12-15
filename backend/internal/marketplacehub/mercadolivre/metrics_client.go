@@ -327,6 +327,12 @@ func (p *Provider) GetItemsBulk(ctx context.Context, accountKey string, itemIDs 
 
 // GetUserVisitsTimeWindow calls GET /users/{user_id}/items_visits/time_window?last={days}&unit=day.
 func (p *Provider) GetUserVisitsTimeWindow(ctx context.Context, accountKey, userID string, lastDays int) (UserVisitsWindowResult, error) {
+	return p.GetUserVisitsTimeWindowEnding(ctx, accountKey, userID, lastDays, "")
+}
+
+// GetUserVisitsTimeWindowEnding calls GET /users/{user_id}/items_visits/time_window with an optional
+// ending=YYYY-MM-DD date (exclusive upper bound per Mercado Livre Visits API docs).
+func (p *Provider) GetUserVisitsTimeWindowEnding(ctx context.Context, accountKey, userID string, lastDays int, endingDate string) (UserVisitsWindowResult, error) {
 	var out UserVisitsWindowResult
 	if lastDays < 1 {
 		lastDays = 30
@@ -335,6 +341,9 @@ func (p *Provider) GetUserVisitsTimeWindow(ctx context.Context, accountKey, user
 		lastDays = 150
 	}
 	path := fmt.Sprintf("/users/%s/items_visits/time_window?last=%d&unit=day", url.PathEscape(userID), lastDays)
+	if end := strings.TrimSpace(endingDate); end != "" {
+		path += "&ending=" + url.QueryEscape(end)
+	}
 	res, err := p.doJSON(ctx, accountKey, http.MethodGet, path, nil)
 	if err != nil {
 		return out, err
@@ -351,6 +360,46 @@ func (p *Provider) GetUserVisitsTimeWindow(ctx context.Context, accountKey, user
 		return out, fmt.Errorf("decode ML user visits window: %w", err)
 	}
 	return out, nil
+}
+
+// GetUserVisitsRange queries store daily visits for either a rolling window or a custom calendar range.
+func (p *Provider) GetUserVisitsRange(ctx context.Context, accountKey, userID string, rng domain.MetricsDateRange) (UserVisitsWindowResult, error) {
+	if !rng.IsCustom || rng.DateTo == "" {
+		return p.GetUserVisitsTimeWindow(ctx, accountKey, userID, rng.Days)
+	}
+
+	brt := time.FixedZone("BRT", -3*3600)
+	todayStr := time.Now().UTC().In(brt).Format("2006-01-02")
+	endingParam := ""
+	if rng.DateTo < todayStr {
+		if parsedEnd, err := time.Parse("2006-01-02", rng.DateTo); err == nil {
+			endingParam = parsedEnd.AddDate(0, 0, 1).Format("2006-01-02")
+		}
+	}
+
+	res, err := p.GetUserVisitsTimeWindowEnding(ctx, accountKey, userID, rng.Days, endingParam)
+	if err != nil {
+		return res, err
+	}
+	if len(res.Results) > 0 && rng.DateFrom != "" && rng.DateTo != "" {
+		filtered := res.Results[:0]
+		sum := 0
+		for _, pt := range res.Results {
+			d := pt.Date
+			if len(d) >= 10 {
+				d = d[:10]
+			}
+			if d >= rng.DateFrom && d <= rng.DateTo {
+				filtered = append(filtered, pt)
+				sum += pt.Total
+			}
+		}
+		if len(filtered) != len(res.Results) {
+			res.Results = filtered
+			res.TotalVisits = sum
+		}
+	}
+	return res, nil
 }
 
 // GetItemVisitsRange calls GET /items/visits?ids={item_id}&date_from=YYYY-MM-DD&date_to=YYYY-MM-DD (1 item per call per ML docs)
@@ -377,8 +426,11 @@ func (p *Provider) GetItemVisitsRange(ctx context.Context, accountKey, itemID st
 		}
 	}
 
-	// Fallback to /items/{item_id}/visits/time_window?last={days}&unit=day
+	// Fallback to /items/{item_id}/visits/time_window?last={days}&unit=day(&ending=YYYY-MM-DD)
 	twPath := fmt.Sprintf("/items/%s/visits/time_window?last=%d&unit=day", url.PathEscape(itemID), days)
+	if to.UTC().Before(time.Now().UTC().Add(-24 * time.Hour)) {
+		twPath += "&ending=" + url.QueryEscape(to.UTC().AddDate(0, 0, 1).Format("2006-01-02"))
+	}
 	twRes, twErr := p.doJSON(ctx, accountKey, http.MethodGet, twPath, nil)
 	if twErr == nil && twRes.StatusCode >= 200 && twRes.StatusCode < 300 {
 		if total, decErr := decodeItemVisitsPayload(twRes.RawBody, itemID); decErr == nil {
@@ -602,8 +654,10 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 		maxOrders = 250
 	}
 	const pageLimit = 50
-	fromUTC := from.UTC().Truncate(time.Hour)
-	toUTC := to.UTC().Truncate(time.Hour).Add(time.Hour)
+	fromUTC := from.UTC()
+	toUTC := to.UTC()
+	queryFromUTC := fromUTC.Truncate(time.Hour)
+	queryToUTC := toUTC.Truncate(time.Hour).Add(time.Hour)
 
 	type queryStrategy struct {
 		name        string
@@ -617,8 +671,8 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 			build: func(limit, offset int) url.Values {
 				q := url.Values{}
 				q.Set("seller", userID)
-				q.Set("order.date_created.from", fromUTC.Format(mlOrderDateLayout))
-				q.Set("order.date_created.to", toUTC.Format(mlOrderDateLayout))
+				q.Set("order.date_created.from", queryFromUTC.Format(mlOrderDateLayout))
+				q.Set("order.date_created.to", queryToUTC.Format(mlOrderDateLayout))
 				q.Set("sort", "date_desc")
 				q.Set("limit", strconv.Itoa(limit))
 				q.Set("offset", strconv.Itoa(offset))
@@ -630,7 +684,8 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 			build: func(limit, offset int) url.Values {
 				q := url.Values{}
 				q.Set("seller", userID)
-				q.Set("order.date_closed.from", fromUTC.Format(mlOrderDateLayout))
+				q.Set("order.date_closed.from", queryFromUTC.Format(mlOrderDateLayout))
+				q.Set("order.date_closed.to", queryToUTC.Format(mlOrderDateLayout))
 				q.Set("sort", "date_desc")
 				q.Set("limit", strconv.Itoa(limit))
 				q.Set("offset", strconv.Itoa(offset))
@@ -643,7 +698,8 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 				q := url.Values{}
 				q.Set("seller", userID)
 				q.Set("order.status", "paid")
-				q.Set("order.date_closed.from", fromUTC.Format(time.RFC3339))
+				q.Set("order.date_closed.from", queryFromUTC.Format(time.RFC3339))
+				q.Set("order.date_closed.to", queryToUTC.Format(time.RFC3339))
 				q.Set("sort", "date_desc")
 				q.Set("limit", strconv.Itoa(limit))
 				q.Set("offset", strconv.Itoa(offset))
@@ -667,7 +723,7 @@ func (p *Provider) SearchSellerOrders(ctx context.Context, accountKey, userID st
 	var lastErr error
 	var emptySuccess bool
 	for _, strat := range strategies {
-		orders, total, statusCode, err := p.fetchSellerOrdersWithStrategy(ctx, accountKey, maxOrders, pageLimit, fromUTC, strat.localFilter, strat.build)
+		orders, total, statusCode, err := p.fetchSellerOrdersWithStrategy(ctx, accountKey, maxOrders, pageLimit, fromUTC, toUTC, strat.localFilter, strat.build)
 		if err == nil {
 			if len(orders) > 0 || strat.localFilter {
 				return orders, total, nil
@@ -757,6 +813,7 @@ func (p *Provider) GetOrderSellerDiscounts(ctx context.Context, accountKey strin
 	}
 	var payload struct {
 		Details []struct {
+			Type  string `json:"type"`
 			Items []struct {
 				ID      string `json:"id"`
 				Amounts struct {
@@ -771,6 +828,13 @@ func (p *Provider) GetOrderSellerDiscounts(ctx context.Context, accountKey strin
 	byItem := make(map[string]float64)
 	total := 0.0
 	for _, d := range payload.Details {
+		// Per official ML Orders API docs, price promotions (type="discount") are already
+		// subtracted from order_items[].unit_price (gross_price = (unit_price + discounts.full) * qty).
+		// Only count post-unit_price seller reductions (e.g. seller-funded coupons/cashbacks)
+		// to prevent double-deducting item price discounts from NetRevenue.
+		if strings.EqualFold(strings.TrimSpace(d.Type), "discount") {
+			continue
+		}
 		for _, it := range d.Items {
 			if it.Amounts.Seller <= 0 {
 				continue
@@ -786,7 +850,8 @@ func (p *Provider) GetOrderSellerDiscounts(ctx context.Context, accountKey strin
 
 // EnrichOrdersFinancials enriches paid orders concurrently with seller shipping costs
 // (/shipments/{id}/costs, deduplicated across pack orders sharing one shipment_id) and
-// seller-funded discounts (embedded or via /orders/{id}/discounts).
+// post-unit_price seller-funded discounts (/orders/{id}/discounts, skipping price promos
+// already baked into order_items[].unit_price).
 func (p *Provider) EnrichOrdersFinancials(ctx context.Context, accountKey, sellerID string, orders []OrderRecord) {
 	if len(orders) == 0 {
 		return
@@ -803,28 +868,12 @@ func (p *Provider) EnrichOrdersFinancials(ctx context.Context, accountKey, selle
 		if st == "cancelled" || st == "invalid" {
 			continue
 		}
-		// Compute any embedded seller discounts first.
-		embTotal := 0.0
-		embByItem := make(map[string]float64)
-		for _, oi := range orders[i].OrderItems {
-			qty := oi.Quantity
-			if qty <= 0 {
-				qty = 1
-			}
-			for _, d := range oi.Discounts {
-				if d.Amounts.Seller > 0 {
-					amt := d.Amounts.Seller * float64(qty)
-					embTotal += amt
-					if oi.Item.ID != "" {
-						embByItem[oi.Item.ID] += amt
-					}
-				}
-			}
-		}
-		orders[i].SellerDiscountTotal = embTotal
-		if len(embByItem) > 0 {
-			orders[i].SellerDiscountByItem = embByItem
-		} else if orders[i].ID > 0 && len(ordersNeedingDiscounts) < 250 {
+		// Embedded order_items[].discounts reflect item-level price discounts that Mercado Livre
+		// already deducted from order_items[].unit_price. Query /orders/{id}/discounts instead
+		// to capture only post-unit_price seller-funded coupons/cashbacks without double-counting.
+		orders[i].SellerDiscountTotal = 0
+		orders[i].SellerDiscountByItem = nil
+		if orders[i].ID > 0 && len(ordersNeedingDiscounts) < 250 {
 			ordersNeedingDiscounts = append(ordersNeedingDiscounts, i)
 		}
 
@@ -932,6 +981,7 @@ func (p *Provider) fetchSellerOrdersWithStrategy(
 	maxOrders int,
 	pageLimit int,
 	fromUTC time.Time,
+	toUTC time.Time,
 	localFilter bool,
 	buildQuery func(limit, offset int) url.Values,
 ) ([]OrderRecord, int, int, error) {
@@ -975,9 +1025,14 @@ func (p *Provider) fetchSellerOrdersWithStrategy(
 			reachedOlder := false
 			for _, ord := range page.Results {
 				tsStr := firstNonEmpty(ord.DateCreated, ord.DateClosed)
-				if ts, ok := parseMLTime(tsStr); ok && ts.Before(fromUTC) {
-					reachedOlder = true
-					continue
+				if ts, ok := parseMLTime(tsStr); ok {
+					if ts.After(toUTC) {
+						continue
+					}
+					if ts.Before(fromUTC) {
+						reachedOlder = true
+						continue
+					}
 				}
 				orders = append(orders, ord)
 			}
@@ -986,9 +1041,23 @@ func (p *Provider) fetchSellerOrdersWithStrategy(
 				break
 			}
 		} else {
-			total = page.Paging.Total
-			orders = append(orders, page.Results...)
-			if len(page.Results) < limit || len(orders) >= total {
+			filteredOut := 0
+			for _, ord := range page.Results {
+				tsStr := firstNonEmpty(ord.DateCreated, ord.DateClosed)
+				if ts, ok := parseMLTime(tsStr); ok {
+					if ts.After(toUTC) || ts.Before(fromUTC) {
+						filteredOut++
+						continue
+					}
+				}
+				orders = append(orders, ord)
+			}
+			if filteredOut == 0 {
+				total = page.Paging.Total
+			} else {
+				total = len(orders)
+			}
+			if len(page.Results) < limit || offset+len(page.Results) >= page.Paging.Total {
 				break
 			}
 		}
@@ -1858,12 +1927,13 @@ func resolveBillingPeriodKeysFromMeta(periods []billingPeriodMeta, fromUTC, toUT
 		}
 	}
 
-	// If the latest official billing cycle already closed before today (e.g., closed on the 6th
-	// and today is the 7th), optionally probe the next monthly cycle key for any new sales today,
-	// as long as total overlapping periods stay within ML's 5 requests/minute /billing budget.
-	if len(overlapping) > 0 && len(overlapping) <= 3 && !latestEnd.IsZero() && !latestKeyTime.IsZero() {
-		todayFloor := time.Date(toUTC.Year(), toUTC.Month(), toUTC.Day(), 0, 0, 0, 0, time.UTC)
-		if latestEnd.Before(todayFloor) {
+	// If the latest official billing cycle already closed before the requested end date
+	// (e.g., closed on the 6th and the report reaches today, even on 90d/150d windows crossing 4+ cycles),
+	// optionally probe the next monthly cycle key so recent sales are never silently dropped.
+	// Because it is marked optional, the caller automatically skips it if ML's 5 req/min cooldown trips.
+	if len(overlapping) > 0 && !latestEnd.IsZero() && !latestKeyTime.IsZero() {
+		toFloor := time.Date(toUTC.Year(), toUTC.Month(), toUTC.Day(), 0, 0, 0, 0, time.UTC)
+		if latestEnd.Before(toFloor) {
 			nextKey := time.Date(latestKeyTime.Year(), latestKeyTime.Month(), 1, 0, 0, 0, 0, time.UTC).AddDate(0, 1, 0).Format("2006-01-02")
 			addKey(nextKey, true)
 		}
@@ -2216,7 +2286,7 @@ func aggregateBillingDetailsToOrders(rows []billingDetailRow, bonifiedDetailIDs 
 	for _, agg := range byOrder {
 		// Filter strictly to the requested period window when timestamp is known.
 		if !agg.saleTime.IsZero() {
-			if agg.saleTime.Before(fromUTC) || agg.saleTime.After(toUTC.Add(24*time.Hour)) {
+			if agg.saleTime.Before(fromUTC) || agg.saleTime.After(toUTC) {
 				continue
 			}
 		}

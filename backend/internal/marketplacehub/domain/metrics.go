@@ -1,12 +1,125 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 // StoreMetricsOptions configures how store-level metrics are gathered for a marketplace account.
 type StoreMetricsOptions struct {
 	AccountKey string `json:"account_key,omitempty"`
 	Days       int    `json:"days,omitempty"`      // Analysis window in days (1..150, default 30)
+	DateFrom   string `json:"date_from,omitempty"` // Optional inclusive start date YYYY-MM-DD (BRT)
+	DateTo     string `json:"date_to,omitempty"`   // Optional inclusive end date YYYY-MM-DD (BRT)
 	MaxItems   int    `json:"max_items,omitempty"` // Max active listings to enrich in detail (1..200, default 50)
+}
+
+// MetricsDateRange represents the resolved UTC time boundaries and inclusive BRT calendar dates
+// for a store metrics query.
+type MetricsDateRange struct {
+	From     time.Time
+	To       time.Time
+	Days     int
+	DateFrom string
+	DateTo   string
+	IsCustom bool
+}
+
+var metricsBRTLoc = time.FixedZone("BRT", -3*3600)
+
+// ResolveMetricsDateRange resolves either a custom inclusive calendar date window (date_from..date_to
+// in America/Sao_Paulo BRT) or a rolling last-N-days window, clamping to 1..maxDays.
+func ResolveMetricsDateRange(now time.Time, days int, dateFromRaw, dateToRaw string, maxDays int) (MetricsDateRange, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	nowUTC := now.UTC()
+	nowBRT := nowUTC.In(metricsBRTLoc)
+	todayBRT := time.Date(nowBRT.Year(), nowBRT.Month(), nowBRT.Day(), 0, 0, 0, 0, metricsBRTLoc)
+
+	if maxDays <= 0 {
+		maxDays = 150
+	}
+	if days <= 0 {
+		days = 30
+	}
+	if days > maxDays {
+		days = maxDays
+	}
+
+	rawFrom := strings.TrimSpace(dateFromRaw)
+	rawTo := strings.TrimSpace(dateToRaw)
+	if rawFrom == "" && rawTo == "" {
+		from := nowUTC.AddDate(0, 0, -days)
+		return MetricsDateRange{
+			From:     from,
+			To:       nowUTC,
+			Days:     days,
+			DateFrom: from.In(metricsBRTLoc).Format("2006-01-02"),
+			DateTo:   nowBRT.Format("2006-01-02"),
+			IsCustom: false,
+		}, nil
+	}
+
+	var toDay time.Time
+	if rawTo != "" {
+		parsed, err := time.ParseInLocation("2006-01-02", rawTo, metricsBRTLoc)
+		if err != nil {
+			return MetricsDateRange{}, NewBadRequest("INVALID_DATE_TO", "Data final inválida. Use o formato YYYY-MM-DD.", nil)
+		}
+		toDay = parsed
+	} else {
+		toDay = todayBRT
+	}
+
+	var fromDay time.Time
+	if rawFrom != "" {
+		parsed, err := time.ParseInLocation("2006-01-02", rawFrom, metricsBRTLoc)
+		if err != nil {
+			return MetricsDateRange{}, NewBadRequest("INVALID_DATE_FROM", "Data inicial inválida. Use o formato YYYY-MM-DD.", nil)
+		}
+		fromDay = parsed
+	} else {
+		fromDay = toDay.AddDate(0, 0, -(days - 1))
+	}
+
+	if fromDay.After(toDay) {
+		return MetricsDateRange{}, NewBadRequest("INVALID_DATE_RANGE", "A data inicial não pode ser posterior à data final.", nil)
+	}
+	if fromDay.After(todayBRT) {
+		return MetricsDateRange{}, NewBadRequest("INVALID_DATE_RANGE", "A data inicial não pode estar no futuro.", nil)
+	}
+	if toDay.After(todayBRT) {
+		toDay = todayBRT
+	}
+
+	spanDays := int(toDay.Sub(fromDay).Hours()/24) + 1
+	if spanDays < 1 {
+		spanDays = 1
+	}
+	if spanDays > maxDays {
+		return MetricsDateRange{}, NewBadRequest(
+			"DATE_RANGE_TOO_LARGE",
+			fmt.Sprintf("O intervalo personalizado suporta até %d dias (período solicitado: %d dias).", maxDays, spanDays),
+			nil,
+		)
+	}
+
+	fromUTC := time.Date(fromDay.Year(), fromDay.Month(), fromDay.Day(), 0, 0, 0, 0, metricsBRTLoc).UTC()
+	toEndUTC := time.Date(toDay.Year(), toDay.Month(), toDay.Day(), 23, 59, 59, 999000000, metricsBRTLoc).UTC()
+	if toEndUTC.After(nowUTC) {
+		toEndUTC = nowUTC
+	}
+
+	return MetricsDateRange{
+		From:     fromUTC,
+		To:       toEndUTC,
+		Days:     spanDays,
+		DateFrom: fromDay.Format("2006-01-02"),
+		DateTo:   toDay.Format("2006-01-02"),
+		IsCustom: true,
+	}, nil
 }
 
 // StoreMetricsReport aggregates store reputation, traffic, sales, questions, catalog health,
@@ -16,6 +129,8 @@ type StoreMetricsReport struct {
 	AccountKey      string                      `json:"account_key"`
 	GeneratedAt     time.Time                   `json:"generated_at"`
 	PeriodDays      int                         `json:"period_days"`
+	DateFrom        string                      `json:"date_from,omitempty"`
+	DateTo          string                      `json:"date_to,omitempty"`
 	Seller          SellerProfileMetrics        `json:"seller"`
 	Traffic         TrafficMetrics              `json:"traffic"`
 	Sales           SalesMetrics                `json:"sales"`

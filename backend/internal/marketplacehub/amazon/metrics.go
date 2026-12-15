@@ -20,13 +20,18 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	if accountKey == "" {
 		accountKey = "default"
 	}
-	days := opts.Days
-	if days <= 0 {
-		days = 30
+	now := time.Now().UTC()
+	rng, rngErr := domain.ResolveMetricsDateRange(now, opts.Days, opts.DateFrom, opts.DateTo, 150)
+	if rngErr != nil {
+		return domain.StoreMetricsReport{
+			Marketplace: domain.MarketplaceAmazon,
+			AccountKey:  accountKey,
+			GeneratedAt: now,
+		}, rngErr
 	}
-	if days > 150 {
-		days = 150
-	}
+	days := rng.Days
+	from := rng.From
+	to := rng.To
 	maxItems := opts.MaxItems
 	if maxItems <= 0 {
 		maxItems = 50
@@ -35,14 +40,13 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 		maxItems = 200
 	}
 
-	now := time.Now().UTC()
-	from := now.AddDate(0, 0, -days)
-
 	report := domain.StoreMetricsReport{
 		Marketplace: domain.MarketplaceAmazon,
 		AccountKey:  accountKey,
 		GeneratedAt: now,
 		PeriodDays:  days,
+		DateFrom:    rng.DateFrom,
+		DateTo:      rng.DateTo,
 	}
 
 	st, err := p.AuthStatus(ctx, accountKey)
@@ -101,7 +105,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	})
 
 	runAsync(func() {
-		list, e := p.GetOrdersRange(ctx, accountKey, from, 200)
+		list, e := p.GetOrdersRange(ctx, accountKey, from, to, 200)
 		if e != nil {
 			addWarn("Falha ao listar pedidos do período na Amazon (/orders/v0/orders): " + e.Error())
 			return
@@ -110,11 +114,11 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	})
 
 	runAsync(func() {
-		txFinancials = p.GetFinancialTransactionsRange(ctx, accountKey, from)
+		txFinancials = p.GetFinancialTransactionsRange(ctx, accountKey, from, to)
 	})
 
 	runAsync(func() {
-		trafficReport = p.TryGetSalesAndTrafficReport(ctx, accountKey, days)
+		trafficReport = p.TryGetSalesAndTrafficReport(ctx, accountKey, rng)
 	})
 
 	wg.Wait()
@@ -123,7 +127,7 @@ func (p *Provider) CollectStoreMetrics(ctx context.Context, opts domain.StoreMet
 	// with order items + real Finances API fees/shipping/promotions (2024-06-19 bulk + v0 fallback).
 	enrichAmazonOrders(ctx, p, accountKey, orders, txFinancials, addWarn)
 
-	salesMetrics, salesBySKU, salesByASIN, dailyOrders := buildAmazonSales(orders, from, now)
+	salesMetrics, salesBySKU, salesByASIN, dailyOrders := buildAmazonSales(orders, from, to)
 
 	// Build ListingMetrics from seller listings + synthesize missing SKUs/ASINs that had sales in period.
 	items := make([]domain.ListingMetric, 0, len(rawListings))
@@ -235,7 +239,7 @@ func enrichAmazonOrders(ctx context.Context, p *Provider, accountKey string, ord
 	if len(orders) == 0 {
 		return
 	}
-	const maxEnrichedOrders = 60
+	const maxEnrichedOrders = 150
 	const maxWorkers = 3
 	sem := make(chan struct{}, maxWorkers)
 	var wg sync.WaitGroup
@@ -292,6 +296,55 @@ type amazonItemSales struct {
 	Discounts          float64
 }
 
+// reconcileAmazonOrderCosts ensures product gross minus itemized marketplace costs matches
+// Amazon Finances SellerNetProceeds without double-deducting PromotionDiscount or distorting
+// seller shipping when the buyer paid shipping at checkout.
+func reconcileAmazonOrderCosts(orderGross, netProceeds, fees, ship, disc, buyerShipping float64, financialsLoaded bool) (float64, float64, float64, float64) {
+	if !financialsLoaded {
+		return orderGross, fees, ship, disc
+	}
+	if buyerShipping > 0 && ship > 0 {
+		netShip := ship - buyerShipping
+		if netShip < 0 {
+			netShip = 0
+		}
+		ship = round2(netShip)
+	}
+	if netProceeds <= 0 {
+		return orderGross, fees, ship, disc
+	}
+	if orderGross < netProceeds {
+		orderGross = round2(netProceeds + fees + ship)
+		disc = 0
+		return orderGross, fees, ship, disc
+	}
+	targetCosts := round2(orderGross - netProceeds)
+	itemized := round2(fees + ship + disc)
+	diff := round2(itemized - targetCosts)
+	if math.Abs(diff) <= 0.01 {
+		return orderGross, fees, ship, disc
+	}
+	if diff > 0 {
+		if disc > 0 {
+			trim := math.Min(disc, diff)
+			disc = round2(disc - trim)
+			diff = round2(diff - trim)
+		}
+		if diff > 0 && ship > 0 {
+			trim := math.Min(ship, diff)
+			ship = round2(ship - trim)
+			diff = round2(diff - trim)
+		}
+		if diff > 0 && fees > 0 {
+			trim := math.Min(fees, diff)
+			fees = round2(fees - trim)
+		}
+	} else {
+		fees = round2(fees + (-diff))
+	}
+	return orderGross, fees, ship, disc
+}
+
 func buildAmazonSales(orders []AmazonOrder, from, to time.Time) (
 	domain.SalesMetrics,
 	map[string]*amazonItemSales,
@@ -307,7 +360,10 @@ func buildAmazonSales(orders []AmazonOrder, from, to time.Time) (
 	byASIN := make(map[string]*amazonItemSales)
 	byDay := make(map[string]int)
 
-	for d := from.UTC().Truncate(24 * time.Hour); !d.After(to.UTC()); d = d.AddDate(0, 0, 1) {
+	brt := time.FixedZone("BRT", -3*3600)
+	fromDay := time.Date(from.In(brt).Year(), from.In(brt).Month(), from.In(brt).Day(), 0, 0, 0, 0, brt)
+	toDay := time.Date(to.In(brt).Year(), to.In(brt).Month(), to.In(brt).Day(), 0, 0, 0, 0, brt)
+	for d := fromDay; !d.After(toDay); d = d.AddDate(0, 0, 1) {
 		byDay[d.Format("2006-01-02")] = 0
 	}
 
@@ -328,27 +384,45 @@ func buildAmazonSales(orders []AmazonOrder, from, to time.Time) (
 		out.PaidOrders++
 
 		itemsGross := 0.0
+		itemsShipping := 0.0
 		itemDiscounts := 0.0
 		for _, it := range o.Items {
 			itemsGross += it.ItemPrice
+			itemsShipping += it.ShippingPrice
 			itemDiscounts += it.PromotionDiscount
 		}
-		orderGross := o.OrderTotalAmount
+		// Per Amazon SP-API, ItemPrice is gross (pre-PromotionDiscount, excluding buyer shipping),
+		// whereas OrderTotalAmount already subtracts PromotionDiscount and includes buyer shipping.
+		// Prefer itemsGross when available so discounts are never deducted twice.
+		usedOrderTotalFallback := false
+		orderGross := itemsGross
 		if orderGross <= 0 {
-			orderGross = itemsGross
+			orderGross = o.OrderTotalAmount
+			usedOrderTotalFallback = true
 		}
-		out.GrossRevenue += orderGross
 
+		orderFees, orderShip, orderDisc := 0.0, 0.0, 0.0
 		if o.FinancialsLoaded {
-			out.TotalSaleFees += o.SellerSaleFees
-			out.TotalShippingCost += o.SellerShippingCost
-			out.TotalDiscounts += o.SellerDiscountTotal
-		} else if itemDiscounts > 0 {
-			out.TotalDiscounts += itemDiscounts
+			orderGross, orderFees, orderShip, orderDisc = reconcileAmazonOrderCosts(
+				orderGross,
+				o.SellerNetProceeds,
+				o.SellerSaleFees,
+				o.SellerShippingCost,
+				o.SellerDiscountTotal,
+				itemsShipping,
+				true,
+			)
+		} else if !usedOrderTotalFallback && itemDiscounts > 0 {
+			orderDisc = itemDiscounts
 		}
+
+		out.GrossRevenue += orderGross
+		out.TotalSaleFees += orderFees
+		out.TotalShippingCost += orderShip
+		out.TotalDiscounts += orderDisc
 
 		if !o.PurchaseDate.IsZero() {
-			day := o.PurchaseDate.UTC().Format("2006-01-02")
+			day := o.PurchaseDate.In(brt).Format("2006-01-02")
 			byDay[day]++
 		}
 
@@ -383,10 +457,10 @@ func buildAmazonSales(orders []AmazonOrder, from, to time.Time) (
 
 			var lineFees, lineShip, lineDisc float64
 			if o.FinancialsLoaded {
-				lineFees = o.SellerSaleFees * share
-				lineShip = o.SellerShippingCost * share
-				lineDisc = o.SellerDiscountTotal * share
-			} else {
+				lineFees = orderFees * share
+				lineShip = orderShip * share
+				lineDisc = orderDisc * share
+			} else if !usedOrderTotalFallback {
 				lineDisc = it.PromotionDiscount
 			}
 

@@ -78,9 +78,20 @@ type OrderDetail struct {
 	// Enriched real financial breakdown from GET /api/v2/payment/get_escrow_detail.
 	EscrowLoaded        bool    `json:"-"`
 	EscrowAmount        float64 `json:"-"`
-	SellerSaleFees      float64 `json:"-"` // commission_fee + service_fee + seller_transaction_fee
+	EscrowProductGross  float64 `json:"-"`
+	SellerSaleFees      float64 `json:"-"` // commission_fee + service_fee + seller_transaction_fee + campaign/ams/processing
 	SellerShippingCost  float64 `json:"-"`
 	SellerDiscountTotal float64 `json:"-"` // voucher_from_seller + seller_coin_cash_back
+}
+
+// OrderEscrowSummary captures official seller settlement fields from GET /api/v2/payment/get_escrow_detail.
+type OrderEscrowSummary struct {
+	Loaded          bool
+	EscrowAmount    float64
+	ProductGross    float64
+	SaleFees        float64
+	ShippingCost    float64
+	SellerDiscounts float64
 }
 
 // GetShopInfo calls GET /api/v2/shop/get_shop_info.
@@ -714,38 +725,48 @@ func (p *Provider) GetOrdersDetailBulk(ctx context.Context, accountKey string, o
 	return out, nil
 }
 
-// GetOrderEscrowDetail calls GET /api/v2/payment/get_escrow_detail for one order to retrieve
-// real Shopee commission, service fee, transaction fee, seller vouchers, shipping cost, and net escrow payout.
-func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN string) (escrowAmount, saleFees, shippingCost, sellerDiscounts float64, ok bool) {
+// GetOrderEscrowSummary calls GET /api/v2/payment/get_escrow_detail for one order to retrieve
+// real Shopee commission, service fee, transaction/campaign fees, seller vouchers, shipping cost,
+// product gross subtotal, and official net escrow payout.
+func (p *Provider) GetOrderEscrowSummary(ctx context.Context, accountKey, orderSN string) OrderEscrowSummary {
 	if strings.TrimSpace(orderSN) == "" {
-		return 0, 0, 0, 0, false
+		return OrderEscrowSummary{}
 	}
 	q := url.Values{}
 	q.Set("order_sn", strings.TrimSpace(orderSN))
 	res, err := p.doShopRequest(ctx, accountKey, http.MethodGet, "/api/v2/payment/get_escrow_detail", q, nil)
 	if err != nil || res == nil || res.StatusCode < 200 || res.StatusCode >= 300 || res.ShopeeErr != "" {
-		return 0, 0, 0, 0, false
+		return OrderEscrowSummary{}
 	}
 
 	var payload struct {
 		Response struct {
 			OrderIncome struct {
-				EscrowAmount           float64 `json:"escrow_amount"`
-				CommissionFee          float64 `json:"commission_fee"`
-				ServiceFee             float64 `json:"service_fee"`
-				SellerTransactionFee   float64 `json:"seller_transaction_fee"`
-				VoucherFromSeller      float64 `json:"voucher_from_seller"`
-				SellerCoinCashBack     float64 `json:"seller_coin_cash_back"`
-				SellerShippingDiscount float64 `json:"seller_shipping_discount"`
-				ReverseShippingFee     float64 `json:"reverse_shipping_fee"`
-				ActualShippingFee      float64 `json:"actual_shipping_fee"`
-				BuyerPaidShippingFee   float64 `json:"buyer_paid_shipping_fee"`
-				ShopeeShippingRebate   float64 `json:"shopee_shipping_rebate"`
+				EscrowAmount               float64 `json:"escrow_amount"`
+				OrderDiscountedPrice       float64 `json:"order_discounted_price"`
+				OrderSellingPrice          float64 `json:"order_selling_price"`
+				CostOfGoodsSold            float64 `json:"cost_of_goods_sold"`
+				OriginalCostOfGoodsSold    float64 `json:"original_cost_of_goods_sold"`
+				CommissionFee              float64 `json:"commission_fee"`
+				ServiceFee                 float64 `json:"service_fee"`
+				SellerTransactionFee       float64 `json:"seller_transaction_fee"`
+				CampaignFee                float64 `json:"campaign_fee"`
+				OrderAMSCommissionFee      float64 `json:"order_ams_commission_fee"`
+				SellerOrderProcessingFee   float64 `json:"seller_order_processing_fee"`
+				VoucherFromSeller          float64 `json:"voucher_from_seller"`
+				SellerCoinCashBack         float64 `json:"seller_coin_cash_back"`
+				SellerShippingDiscount     float64 `json:"seller_shipping_discount"`
+				ReverseShippingFee         float64 `json:"reverse_shipping_fee"`
+				ActualShippingFee          float64 `json:"actual_shipping_fee"`
+				BuyerPaidShippingFee       float64 `json:"buyer_paid_shipping_fee"`
+				ShopeeShippingRebate       float64 `json:"shopee_shipping_rebate"`
+				ShippingFeeDiscountFrom3PL float64 `json:"shipping_fee_discount_from_3pl"`
+				FinalShippingFee           float64 `json:"final_shipping_fee"`
 			} `json:"order_income"`
 		} `json:"response"`
 	}
 	if err := json.Unmarshal(res.RawBody, &payload); err != nil {
-		return 0, 0, 0, 0, false
+		return OrderEscrowSummary{}
 	}
 	inc := payload.Response.OrderIncome
 	abs := func(v float64) float64 {
@@ -754,13 +775,40 @@ func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN
 		}
 		return v
 	}
-	fees := abs(inc.CommissionFee) + abs(inc.ServiceFee) + abs(inc.SellerTransactionFee)
+	fees := abs(inc.CommissionFee) + abs(inc.ServiceFee) + abs(inc.SellerTransactionFee) +
+		abs(inc.CampaignFee) + abs(inc.OrderAMSCommissionFee) + abs(inc.SellerOrderProcessingFee)
 	disc := abs(inc.VoucherFromSeller) + abs(inc.SellerCoinCashBack)
 	ship := abs(inc.ReverseShippingFee) + abs(inc.SellerShippingDiscount)
-	if netShipGap := inc.ActualShippingFee - inc.BuyerPaidShippingFee - inc.ShopeeShippingRebate; netShipGap > 0.01 {
+	if inc.FinalShippingFee < -0.01 {
+		ship += -inc.FinalShippingFee
+	} else if netShipGap := inc.ActualShippingFee - inc.BuyerPaidShippingFee - inc.ShopeeShippingRebate - inc.ShippingFeeDiscountFrom3PL; netShipGap > 0.01 {
 		ship += netShipGap
 	}
-	return inc.EscrowAmount, fees, ship, disc, true
+	productGross := inc.OrderDiscountedPrice
+	if productGross <= 0 {
+		productGross = inc.CostOfGoodsSold
+	}
+	if productGross <= 0 {
+		productGross = inc.OrderSellingPrice
+	}
+	if productGross <= 0 {
+		productGross = inc.OriginalCostOfGoodsSold
+	}
+	return OrderEscrowSummary{
+		Loaded:          true,
+		EscrowAmount:    inc.EscrowAmount,
+		ProductGross:    productGross,
+		SaleFees:        fees,
+		ShippingCost:    ship,
+		SellerDiscounts: disc,
+	}
+}
+
+// GetOrderEscrowDetail calls GET /api/v2/payment/get_escrow_detail for one order to retrieve
+// real Shopee commission, service fee, transaction fee, seller vouchers, shipping cost, and net escrow payout.
+func (p *Provider) GetOrderEscrowDetail(ctx context.Context, accountKey, orderSN string) (escrowAmount, saleFees, shippingCost, sellerDiscounts float64, ok bool) {
+	summary := p.GetOrderEscrowSummary(ctx, accountKey, orderSN)
+	return summary.EscrowAmount, summary.SaleFees, summary.ShippingCost, summary.SellerDiscounts, summary.Loaded
 }
 
 // ItemComment represents one buyer review/comment returned by GET /api/v2/product/get_comment.
