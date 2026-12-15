@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import {
   Product,
   Category,
@@ -13,12 +13,6 @@ import {
 } from '../../../types';
 import { Modal, TabItem } from '../../../components/ui';
 import { ProductFormContainer as ProductFormModal } from '../ProductFormContainer';
-import {
-  MarketplaceConnectionsPanel,
-  CarrierSettingsPanel,
-  MarketplacePublisherPanel,
-  MarketplaceReportsPanel,
-} from './panels';
 import { AdminDashboard } from './AdminDashboard';
 import { AdminInventory } from './AdminInventory';
 import { MercadoPagoSettings } from './MercadoPagoSettings';
@@ -26,18 +20,56 @@ import { TenantOrdersPipelinePanel } from './TenantOrdersPipelinePanel';
 import { TenantFilamentInventoryPanel } from './TenantFilamentInventoryPanel';
 import { AdminProductsTab } from './AdminProductsTab';
 import { AdminOrdersTab } from './AdminOrdersTab';
-import { ImageConverterTab } from './ImageConverterTab';
-import { ThreeMfSplitterTab } from './ThreeMfSplitterTab';
-import { Studio3DTab } from './Studio3DTab';
 import { TenantChatPanel } from './TenantChatPanel';
 import { PromotionsManagementPanel } from './PromotionsManagementPanel';
-import { AdminNFeTab } from './AdminNFeTab';
 import {
   Store,
   AlertCircle,
   CheckCircle2,
   ArrowLeft,
+  Loader2,
 } from 'lucide-react';
+
+// Lazy-loaded heavy tabs so the initial AdminApp bundle stays lean
+const AdminNFeTab = lazy(() =>
+  import('./AdminNFeTab').then((m) => ({ default: m.AdminNFeTab }))
+);
+const MarketplaceConnectionsPanel = lazy(() =>
+  import('./panels/MarketplaceConnectionsPanel').then((m) => ({
+    default: m.MarketplaceConnectionsPanel,
+  }))
+);
+const MarketplacePublisherPanel = lazy(() =>
+  import('./panels/MarketplacePublisherPanel').then((m) => ({
+    default: m.MarketplacePublisherPanel,
+  }))
+);
+const MarketplaceReportsPanel = lazy(() =>
+  import('./panels/MarketplaceReportsPanel').then((m) => ({
+    default: m.MarketplaceReportsPanel,
+  }))
+);
+const CarrierSettingsPanel = lazy(() =>
+  import('./panels/CarrierSettingsPanel').then((m) => ({
+    default: m.CarrierSettingsPanel,
+  }))
+);
+const ImageConverterTab = lazy(() =>
+  import('./ImageConverterTab').then((m) => ({ default: m.ImageConverterTab }))
+);
+const ThreeMfSplitterTab = lazy(() =>
+  import('./ThreeMfSplitterTab').then((m) => ({ default: m.ThreeMfSplitterTab }))
+);
+const Studio3DTab = lazy(() =>
+  import('./Studio3DTab').then((m) => ({ default: m.Studio3DTab }))
+);
+
+const AdminTabFallback: React.FC = () => (
+  <div className="flex min-h-[260px] flex-col items-center justify-center gap-3 rounded-2xl border border-slate-200 bg-white/80 p-8 text-slate-500 shadow-sm dark:border-chumbo-800 dark:bg-chumbo-900/50 dark:text-slate-400">
+    <Loader2 className="h-6 w-6 animate-spin text-cyan-600 dark:text-laser-400" />
+    <span className="text-xs font-semibold">Carregando módulo...</span>
+  </div>
+);
 
 export type AdminSection =
   | 'dashboard'
@@ -385,7 +417,8 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
           )}
 
           <div className="min-w-0">
-            {activeTab === 'dashboard' && (
+            <Suspense fallback={<AdminTabFallback />}>
+              {activeTab === 'dashboard' && (
               <AdminDashboard
                 orders={orders}
                 products={products}
@@ -503,9 +536,10 @@ export const AdminModalView: React.FC<AdminModalViewProps> = ({
                   onAccountsChanged={setCarrierAccounts}
                   onMessage={onMessage}
                 />
-                {activeTenant && <MercadoPagoSettings tenantId={activeTenant.id} />}
-              </div>
-            )}
+                  {activeTenant && <MercadoPagoSettings tenantId={activeTenant.id} />}
+                </div>
+              )}
+            </Suspense>
           </div>
         </div>
       </div>
