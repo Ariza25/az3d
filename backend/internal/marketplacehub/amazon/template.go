@@ -318,6 +318,24 @@ func MergeTemplateWithRequest(tpl domain.ListingTemplate, req domain.PublishProd
 		payload[k] = v
 	}
 
+	// Parent variation containers (parentage_level=parent) must use LISTING_PRODUCT_ONLY
+	// and omit offer/child-only attributes so Amazon SP-API creates clean variation families.
+	if strings.EqualFold(extractFirstAttrString(attrs, "parentage_level"), "parent") {
+		payload["requirements"] = "LISTING_PRODUCT_ONLY"
+		for _, offerAttr := range []string{
+			"purchasable_offer",
+			"fulfillment_availability",
+			"condition_type",
+			"merchant_shipping_group",
+			"list_price",
+			"color",
+			"item_package_dimensions",
+			"item_package_weight",
+		} {
+			delete(attrs, offerAttr)
+		}
+	}
+
 	payload["attributes"] = attrs
 	sku = strings.TrimSpace(req.SKU)
 	return payload, sku, description

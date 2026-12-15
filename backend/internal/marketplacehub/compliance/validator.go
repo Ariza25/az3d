@@ -237,14 +237,19 @@ func validateAmazon(payload map[string]any, description string, ctx Context) dom
 	checkTextPolicy("attributes.item_name", title, addErr, addWarn)
 	checkTextPolicy("attributes.product_description", desc, addErr, addWarn)
 
-	price := extractAmazonPrice(attrs)
-	if price <= 0 {
-		addErr("INVALID_PRICE", "attributes.purchasable_offer", "price (attributes.purchasable_offer) deve ser maior que zero.")
-	}
+	isParent := strings.EqualFold(extractAmazonAttrValue(attrs, "parentage_level"), "parent") ||
+		strings.EqualFold(strings.TrimSpace(asString(payload["requirements"])), "LISTING_PRODUCT_ONLY")
 
-	qty := extractAmazonQuantity(attrs)
-	if qty < 1 {
-		addErr("INVALID_QUANTITY", "attributes.fulfillment_availability", "available_quantity (attributes.fulfillment_availability) deve ser no mínimo 1.")
+	if !isParent {
+		price := extractAmazonPrice(attrs)
+		if price <= 0 {
+			addErr("INVALID_PRICE", "attributes.purchasable_offer", "price (attributes.purchasable_offer) deve ser maior que zero.")
+		}
+
+		qty := extractAmazonQuantity(attrs)
+		if qty < 1 {
+			addErr("INVALID_QUANTITY", "attributes.fulfillment_availability", "available_quantity (attributes.fulfillment_availability) deve ser no mínimo 1.")
+		}
 	}
 
 	picKeys := extractAmazonImageURLs(attrs)
@@ -254,9 +259,11 @@ func validateAmazon(payload map[string]any, description string, ctx Context) dom
 		addErr("DUPLICATE_TEMPLATE_PICTURES", "attributes.main_product_image_locator", "As imagens são idênticas às do anúncio molde. Envie imagens próprias do novo produto (ou marque allow_reuse_template_pictures=true).")
 	}
 
-	gtin := extractAmazonAttrValue(attrs, "externally_assigned_product_identifier")
-	if gtin != "" || !extractAmazonBoolAttr(attrs, "supplier_declared_has_product_identifier_exemption") {
-		checkGTIN(gtin, "attributes.externally_assigned_product_identifier", ctx, addErr, addWarn)
+	if !isParent {
+		gtin := extractAmazonAttrValue(attrs, "externally_assigned_product_identifier")
+		if gtin != "" || !extractAmazonBoolAttr(attrs, "supplier_declared_has_product_identifier_exemption") {
+			checkGTIN(gtin, "attributes.externally_assigned_product_identifier", ctx, addErr, addWarn)
+		}
 	}
 
 	return domain.ComplianceReport{

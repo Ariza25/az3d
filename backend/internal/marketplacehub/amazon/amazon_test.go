@@ -185,6 +185,57 @@ func TestMergeAmazonTemplate_BRFieldsAndGTINExemption(t *testing.T) {
 	}
 }
 
+func TestMergeAmazonTemplate_ParentVariationContainer(t *testing.T) {
+	tpl := domain.ListingTemplate{
+		ID:          "tpl_amz_br",
+		Marketplace: domain.MarketplaceAmazon,
+		ModelType:   "amazon_sp_api_2021_08_01",
+		SanitizedPayload: map[string]any{
+			"productType":  "VASE",
+			"requirements": "LISTING",
+			"attributes": map[string]any{
+				"condition_type":          []map[string]any{{"value": "new_new", "marketplace_id": "A2Q3Y263D00KWC"}},
+				"merchant_shipping_group": []map[string]any{{"value": "legacy-template-id", "marketplace_id": "A2Q3Y263D00KWC"}},
+			},
+		},
+	}
+
+	payload, sku, desc := MergeTemplateWithRequest(tpl, domain.PublishProductRequest{
+		TemplateID:  tpl.ID,
+		SKU:         "SKU-VAS-COR",
+		CategoryID:  "VASE",
+		Title:       "Vasinho Cachepô Coração Impressão 3D Decorativo",
+		Description: "Vasinho decorativo produzido em impressão 3D com filamento PLA.",
+		Pictures:    []domain.PictureInput{{Source: "https://cdn.az3d.test/vaso-parent.jpg"}},
+		ExtraFields: map[string]any{
+			"brand": "Genérico",
+			"attributes": map[string]any{
+				"parentage_level": []map[string]any{{"value": "parent", "marketplace_id": "A2Q3Y263D00KWC"}},
+				"variation_theme": []map[string]any{{"name": "COLOR"}},
+			},
+		},
+	}, "A2Q3Y263D00KWC")
+
+	if payload["requirements"] != "LISTING_PRODUCT_ONLY" {
+		t.Fatalf("requirements = %v, want LISTING_PRODUCT_ONLY", payload["requirements"])
+	}
+	attrs := payload["attributes"].(map[string]any)
+	for _, forbidden := range []string{"purchasable_offer", "fulfillment_availability", "condition_type", "merchant_shipping_group", "list_price", "color"} {
+		if _, exists := attrs[forbidden]; exists {
+			t.Errorf("parent listing should strip offer/child attribute %q", forbidden)
+		}
+	}
+
+	report := compliance.ValidatePayload(payload, desc, compliance.Context{
+		Marketplace: domain.MarketplaceAmazon,
+		ModelType:   "amazon_sp_api_2021_08_01",
+		SKU:         sku,
+	})
+	if !report.Passed {
+		t.Fatalf("expected parent listing to pass compliance without price/quantity, errors=%+v", report.Errors)
+	}
+}
+
 type fakeAmazonStore struct {
 	tok *domain.OAuthToken
 }
